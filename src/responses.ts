@@ -4,8 +4,16 @@ export type ProblemSummary = { message: string; incomplete: boolean };
 
 export function classifyProblem(detail: string, s: Strings): ProblemSummary {
   if (!detail.trim()) return { message: "", incomplete: false };
+  // Numeric DOI suffixes and URL paths are not HTTP status codes.
+  detail = detail.replace(/https?:\/\/\S+/gi, "");
+  if (
+    /\b(?:401|403|418)\b|access blocked|captcha|not a bot|访问受限|not a PDF \(HTML\)/i.test(
+      detail,
+    )
+  )
+    return { message: s.sourceBlocked, incomplete: true };
   const incomplete =
-    /\b(?:403|429|5\d\d)\b|rate.?limit|timed?\s*out|timeout|access blocked|captcha|not a bot|\bHTTP\b|Offline|访问受限/i.test(
+    /\b(?:429|5\d\d)\b|rate.?limit|timed?\s*out|timeout|\bHTTP\b|Offline/i.test(
       detail,
     );
   if (/timed?\s*out|timeout|超时/i.test(detail))
@@ -27,8 +35,6 @@ export function classifyProblem(detail: string, s: Strings): ProblemSummary {
       incomplete,
     };
   }
-  if (/\b403\b|access blocked|captcha|not a bot|访问受限/i.test(detail))
-    return { message: s.sourceBlocked, incomplete };
   if (/No suitable Zotero translator/i.test(detail))
     return { message: s.noTranslator, incomplete };
   if (/invalid (?:JSON|XML)|Non-JSON|非 JSON/i.test(detail))
@@ -83,7 +89,7 @@ export function parseJSONResponse(
 export function checkAccess(text: string, message = "Access blocked"): void {
   if (
     /^\s*</.test(text) &&
-    /making sure you|not a bot|not a robot|anubis|\.within\.website|captcha|access denied|unusual traffic|automated queries|systems have detected/i.test(
+    /<title[^>]*>\s*just a moment|verify (?:that )?you are human|cf-chl-|making sure you|not a bot|not a robot|anubis|\.within\.website|captcha|access denied|unusual traffic|automated queries|systems have detected/i.test(
       text,
     )
   )

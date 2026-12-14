@@ -177,7 +177,7 @@ export function supplementMetadata(
 export function bibliographyEvidence(doc: Document): string | undefined {
   const entries = Array.from(
     doc.querySelectorAll?.(
-      'pre, .bibtex-text-entry, script[type="application/x-bibtex"]',
+      'pre, .bibref, .bibtex-text-entry, script[type="application/x-bibtex"]',
     ) || [],
   ).filter((node) =>
     /^\s*@(?:inproceedings|article|incollection)\s*[{(]/i.test(

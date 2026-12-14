@@ -1,16 +1,30 @@
 import { publicationForItem } from "./publication-short";
+import { renderTitleMath } from "./title-math";
 
 declare const Zotero: any;
 
 export const REPLACE_PUBLICATION_PREF =
   "extensions.zotero.metadata-linter.replace-publication-column";
 
-// Decorate only the native Publication cell and leave row data/sorting untouched.
-export class PublicationColumnView {
-  private timers = new Map<any, ReturnType<typeof setTimeout>>();
-  private views = new Map<any, { view: any; release: () => void }>();
+export const TITLE_MATH_PREF = "extensions.zotero.metadata-linter.titleMath";
 
-  enabled(): boolean {
+// Both display options share one wrapper. Sorting and stored data stay native.
+export class LibraryColumns {
+  private timers = new Map<any, ReturnType<typeof setTimeout>>();
+  private views = new Map<
+    any,
+    {
+      view: any;
+      options: { math: boolean; publication: boolean };
+      release: () => void;
+    }
+  >();
+
+  mathEnabled(): boolean {
+    return Zotero.Prefs?.get(TITLE_MATH_PREF, true) !== false;
+  }
+
+  publicationEnabled(): boolean {
     return Zotero.Prefs?.get(REPLACE_PUBLICATION_PREF, true) !== false;
   }
 
@@ -35,7 +49,7 @@ export class PublicationColumnView {
     if (win.closed) return;
     if (!view?._renderCell || !view?.getRow) {
       if (attempt >= 100) {
-        Zotero.logError(new Error("Publication view did not become ready"));
+        Zotero.logError(new Error("Library columns did not become ready"));
         return;
       }
       this.timers.set(
@@ -44,11 +58,25 @@ export class PublicationColumnView {
       );
       return;
     }
-    if (!this.enabled()) {
+    const options = {
+      math: this.mathEnabled(),
+      publication: this.publicationEnabled(),
+    };
+    if (!options.math && !options.publication) {
       this.restore([win]);
       return;
     }
-    if (this.views.has(win)) return;
+    if (existing && existing.view === view) {
+      if (
+        existing.options.math !== options.math ||
+        existing.options.publication !== options.publication
+      ) {
+        Object.assign(existing.options, options);
+        this.redraw(view);
+      }
+      return;
+    }
+    const cache = new Map<string, Element | null>();
     const original = view._renderCell;
     const owned = Object.hasOwn(view, "_renderCell");
     let active = true;
@@ -59,7 +87,11 @@ export class PublicationColumnView {
       column: any,
       ...rest: any[]
     ) {
-      if (active && column.dataKey === "publicationTitle") {
+      if (
+        active &&
+        options.publication &&
+        column.dataKey === "publicationTitle"
+      ) {
         const item = this.getRow(index)?.ref;
         if (item?.isRegularItem) {
           try {
@@ -69,13 +101,30 @@ export class PublicationColumnView {
           }
         }
       }
-      return original.call(this, index, data, column, ...rest);
+      const cell = original.call(this, index, data, column, ...rest);
+      if (
+        active &&
+        options.math &&
+        column.dataKey === "title" &&
+        typeof data === "string" &&
+        /[$]|\\[(\[]/.test(data) &&
+        this.getRow(index)?.ref?.isRegularItem?.()
+      ) {
+        try {
+          renderTitleMath(cell, cache);
+        } catch (error) {
+          Zotero.logError(error);
+        }
+      }
+      return cell;
     };
     view._renderCell = render;
     this.views.set(win, {
       view,
+      options,
       release: () => {
         active = false;
+        cache.clear();
         // Preserve wrappers another plugin may have installed after ours.
         if (view._renderCell === render) {
           if (owned) view._renderCell = original;

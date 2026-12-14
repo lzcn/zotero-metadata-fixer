@@ -31,5 +31,8 @@
     "printWidth": 80,
     "tabWidth": 2,
     "endOfLine": "lf"
+  },
+  "dependencies": {
+    "katex": "0.18.10"
   }
 }

@@ -86,3 +86,27 @@ body.progress-dialog {
   background: var(--ui-active);
   color: var(--ui-fg);
 }
+.progress-dialog .article-status {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.article-status .cell-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.article-status .open-article {
+  appearance: none;
+  flex: none;
+  color: var(--ui-accent);
+  cursor: pointer;
+  font: inherit;
+  border: 0;
+  padding: 0;
+  margin: 0;
+  background: transparent;
+}
+.open-article:hover {
+  text-decoration: underline;
+}

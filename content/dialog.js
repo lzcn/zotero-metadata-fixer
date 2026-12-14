@@ -16,7 +16,10 @@ let sortDirection = 1;
 let sized = false;
 let renderFrame = null;
 let disposed = false;
-const statusText = (entry) => entry.pdfStatus || entry.status || "";
+const statusText = (entry) =>
+  entry.pdfStatus && entry.status === s.updated && entry.action !== s.fullText
+    ? [entry.status, entry.pdfStatus].join(" · ")
+    : entry.pdfStatus || entry.status || "";
 function done() {
   if (!data.finished && !data.cancelled) data.cancel();
   data.onResult(null);
@@ -147,7 +150,7 @@ root.render(
       {
         dataKey: "status",
         label: s.status,
-        width: 240,
+        width: 274,
         minWidth: 160,
         staticWidth: true,
       },
@@ -196,6 +199,22 @@ root.render(
               ].join("\n")
             : entry[column.dataKey] || "";
         if (column.dataKey === "status") {
+          if (entry.articleURL && data.openArticle) {
+            const open = document.createElement("button");
+            open.className = "open-article";
+            open.type = "button";
+            open.textContent = s.openArticle;
+            open.title = entry.articleURL;
+            open.addEventListener("click", (event) => {
+              event.stopPropagation();
+              data.openArticle(entry);
+            });
+            const label = document.createElement("span");
+            label.className = "cell-text";
+            label.textContent = text;
+            cell.classList.add("article-status");
+            cell.replaceChildren(label, open);
+          }
           // Keep the diagnostic tooltip instead of the table's truncated-text tooltip.
           cell.addEventListener("mouseover", (event) =>
             event.stopPropagation(),

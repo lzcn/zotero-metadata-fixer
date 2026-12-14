@@ -1,9 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
-  PublicationColumnView,
+  LibraryColumns,
   REPLACE_PUBLICATION_PREF,
-} from "../.tests-build/publication-column.js";
+  TITLE_MATH_PREF,
+} from "../.tests-build/library-columns.js";
 
 function fixture() {
   const preferences = new Map();
@@ -53,9 +54,9 @@ function fixture() {
   return { preferences, item, view, win, render, redraws: () => redraws };
 }
 
-test("native cell decoration affects only Publication, preserves preferences and restores its renderer", () => {
+test("native cell decoration abbreviates Publication, preserves preferences and restores its renderer", () => {
   const { view, win, render, redraws } = fixture();
-  const controller = new PublicationColumnView();
+  const controller = new LibraryColumns();
   const original = view._renderCell;
   const prefs = structuredClone(view._getColumnPrefs());
   controller.sync(win);
@@ -74,7 +75,7 @@ test("native cell decoration affects only Publication, preserves preferences and
 
 test("disabling preserves a later plugin wrapper but makes our decoration inert", () => {
   const { view, win, render } = fixture();
-  const controller = new PublicationColumnView();
+  const controller = new LibraryColumns();
   controller.sync(win);
   const inner = view._renderCell;
   const later = function (...args) {
@@ -92,8 +93,9 @@ test("disabling preserves a later plugin wrapper but makes our decoration inert"
 
 test("switch, field edits, window replacement and non-item rows retain native behavior", () => {
   const { view, win, render, preferences, item } = fixture();
-  const controller = new PublicationColumnView();
+  const controller = new LibraryColumns();
   const original = view._renderCell;
+  preferences.set(TITLE_MATH_PREF, false);
   preferences.set(REPLACE_PUBLICATION_PREF, false);
   controller.sync(win);
   assert.equal(view._renderCell, original);
@@ -118,7 +120,7 @@ test("shutdown removes an instance decoration and restores an inherited renderer
   const original = view._renderCell;
   delete view._renderCell;
   Object.setPrototypeOf(view, { _renderCell: original });
-  const controller = new PublicationColumnView();
+  const controller = new LibraryColumns();
   controller.sync(win);
   assert.equal(render().data, "TMC");
   controller.restore([win]);

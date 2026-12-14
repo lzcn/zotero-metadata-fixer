@@ -356,12 +356,12 @@ startup = async function(data) {
           if (originalAccent) root.style.setProperty('--ui-accent', originalAccent); else root.style.removeProperty('--ui-accent');
         }
       };
-      const capture = async (name, window) => {
+      const capture = async (name, window, rect, scale = 1) => {
         for(const root of window.document.querySelectorAll('.plugin-preferences, .progress-dialog'))auditUI(window,root);
         const folder = ${JSON.stringify(process.env.ML_HOST_SCREENSHOTS || "")};
         if (!folder) return;
         await IOUtils.makeDirectory(folder, {ignoreExisting:true});
-        const image = await window.browsingContext.currentWindowGlobal.drawSnapshot(undefined,1,"white");
+        const image = await window.browsingContext.currentWindowGlobal.drawSnapshot(rect,scale,"white");
         const canvas = window.document.createElementNS("http://www.w3.org/1999/xhtml","canvas");
         canvas.width=image.width;canvas.height=image.height;canvas.getContext('2d').drawImage(image,0,0);image.close();
         const blob=await new Promise(resolve=>canvas.toBlob(resolve));
@@ -379,6 +379,23 @@ startup = async function(data) {
         const column = view._getColumns().find(col => col.dataKey === 'publicationTitle');
         return view._renderCell(index, view.getCellText(index, 'publicationTitle'), column, false).textContent;
       };
+      const mathItem = new Zotero.Item('journalArticle');
+      const mathTitle = 'Transformed $\\\\ell_1$ Regularizations for <i>Robust</i> PCA with $\\\\alpha^2$';
+      mathItem.setField('title',mathTitle);
+      await mathItem.saveTx();
+      await win.ZoteroPane.selectItem(mathItem.id);
+      const renderTitle = () => {
+        const index = view.getRowIndexByID(mathItem.id);
+        return view._renderCell(index,view.getCellText(index,'title'),view._getColumns().find(col => col.dataKey === 'title'),true);
+      };
+      const titleCell = renderTitle();
+      if (titleCell.querySelector('msub')?.textContent !== 'ℓ1' || titleCell.querySelector('msup')?.textContent !== 'α2' || !titleCell.querySelector('.item-icon') || titleCell.textContent.includes('$') || !titleCell.textContent.includes('Robust') || mathItem.getField('title') !== mathTitle) throw new Error('Title math failed: '+titleCell.outerHTML);
+      const visibleFormula = await wait(() => doc.querySelector('.cell-text math msub'));
+      const mathBox = visibleFormula.getBoundingClientRect();
+      const rowBox = visibleFormula.closest('.row').getBoundingClientRect();
+      if (!mathBox.width || mathBox.top < rowBox.top - 1 || mathBox.bottom > rowBox.bottom + 1) throw new Error('Clipped title math ' + JSON.stringify({mathBox,rowBox}));
+      await capture('title-math',win, new win.DOMRect(rowBox.x,rowBox.y-32,rowBox.width,rowBox.height+36),2);
+      result.titleMath = {width:mathBox.width,height:mathBox.height,rowHeight:rowBox.height};
       result.publicationColumn = [];
       for (const [type, field, title, expected, abbreviation] of [
         ['conferencePaper', 'proceedingsTitle', '2025 IEEE/CVF Conference on Computer Vision and Pattern Recognition (CVPR)', 'CVPR'],
@@ -438,9 +455,10 @@ startup = async function(data) {
       toggleEntry.setField('publicationTitle', 'IEEE Transactions on Mobile Computing');
       await toggleEntry.saveTx();
 
-      const menu = doc.getElementById('metadata-linter-fill');
-      const actionNodes = () => [...doc.getElementById('zotero-itemmenu').children].filter(node => ['metadata-linter-fill','metadata-linter-fix','metadata-linter-pdf'].includes(node.id));
-      if (!menu || actionNodes().length !== 3 || actionNodes().some(node => node.localName !== 'menuitem' || !node.getAttribute('image')?.endsWith('.svg'))) throw new Error('Expected three native actions with icons');
+      const menu = doc.getElementById('metadata-linter-update');
+      const actionNodes = () => [...doc.getElementById('zotero-itemmenu').children].filter(node => node.id === 'metadata-linter-update');
+      if (!menu || actionNodes().length !== 1 || doc.getElementById('metadata-linter-more') || doc.querySelectorAll('#zotero-itemmenu menuitem[id^="metadata-linter-"]').length !== 1 || actionNodes().some(node => node.localName !== 'menuitem' || !node.getAttribute('image')?.endsWith('.svg'))) throw new Error('Expected one Metadata Fixer action');
+      if (menu.getAttribute('label') !== strings.update || menu.getAttribute('tooltiptext') !== strings.updateHelp) throw new Error('Update action label or tip is incorrect');
       result.menu = {labels:actionNodes().map(node => node.getAttribute('label'))};
       await win.ZoteroPane.selectItem(toggleEntry.id);
       await win.ZoteroPane.buildItemContextMenu();
@@ -448,16 +466,12 @@ startup = async function(data) {
       const menuActions = [];
       MLRuntime.run = async (_win, mode) => {menuActions.push(mode);};
       try {
-        if (doc.getElementById('metadata-linter-default')) throw new Error('Duplicate plugin entry');
-        if (actionNodes()[0].id !== 'metadata-linter-fill') throw new Error('Preferred action is not first');
+        if (doc.getElementById('metadata-linter-default') || doc.getElementById('metadata-linter-fill') || doc.getElementById('metadata-linter-fix') || doc.getElementById('metadata-linter-pdf')) throw new Error('Duplicate or obsolete plugin entry');
         const listenerService = Cc['@mozilla.org/eventlistenerservice;1'].getService(Ci.nsIEventListenerService);
-        const invokeCommand = element => {
-          const listeners = listenerService.getListenerInfoFor(element).filter(info => info.type === 'command');
-          if (listeners.length !== 1) throw new Error('Expected one command handler on ' + element.id);
-          listeners[0].listenerObject.call(element, new win.Event('command'));
-        };
-        for (const mode of ['fill','fix','pdf']) invokeCommand(doc.getElementById('metadata-linter-' + mode));
-        if (JSON.stringify(menuActions) !== JSON.stringify(['fill','fix','pdf'])) throw new Error('Default or submenu action routing failed: ' + JSON.stringify({actions:menuActions,submenu:menu.outerHTML}));
+        const listeners = listenerService.getListenerInfoFor(menu).filter(info => info.type === 'command');
+        if (listeners.length !== 1) throw new Error('Expected one command handler on ' + menu.id);
+        listeners[0].listenerObject.call(menu, new win.Event('command'));
+        if (JSON.stringify(menuActions) !== JSON.stringify(['update'])) throw new Error('Update action routing failed: ' + JSON.stringify({actions:menuActions,menu:menu.outerHTML}));
         result.menuActions = menuActions;
       } finally { MLRuntime.run = savedMenuRun; }
 
@@ -482,11 +496,11 @@ startup = async function(data) {
         return {candidates: [], warnings: []};
       }};
       MLRuntime.retriever = {retrieveCurrent: async () => ({metadata: {...item.toJSON(), title: item.getField('title').toUpperCase(), proceedingsTitle: 'International Conference on Learning Representations 2026', abstractNote:'Updated without confirmation'}, source: 'host fixture', warnings: []})};
-      const running = MLRuntime.run(win, 'fix');
+      const running = MLRuntime.run(win, 'update');
       await new Promise(resolve => setTimeout(resolve, 400));
       if (progressState?.cancelled || !MLRuntime.busy) throw new Error('Operation cancelled during initial dialog loading');
       const generation = MLRuntime.generation;
-      await MLRuntime.run(win, 'fix');
+      await MLRuntime.run(win, 'update');
       if (generation !== MLRuntime.generation) throw new Error('Duplicate invocation cancelled an operation');
       await running;
       result.operation = {finished: progressState.finished, cancelled: progressState.cancelled, status: progressState.rows[0].status};
@@ -506,20 +520,20 @@ startup = async function(data) {
         await current.saveTx();
         return {metadata, source: 'host fixture', warnings: []};
       }};
-      await MLRuntime.run(win, 'fix');
+      await MLRuntime.run(win, 'update');
       if (concurrentItem.getField('abstractNote') !== 'User edit during lookup' || concurrentItem.getField('DOI') || progressState.rows[0].status !== strings.failed || !progressState.rows[0].problem.includes(strings.itemChanged)) throw new Error('Concurrent native edit was not protected across retrieval');
       result.concurrentRetrievalEdit = true;
       for (const dialog of [...MLRuntime.dialogs]) dialog.close();
       MLRuntime.retriever = beforeConcurrentRetriever;
       await win.ZoteroPane.selectItem(item.id);
 
-      const cancelling = MLRuntime.run(win, 'fix');
+      const cancelling = MLRuntime.run(win, 'update');
       const progressDialog = await wait(() => [...MLRuntime.dialogs].find(window => !window.closed && window.arguments?.[0]?.kind === 'progress' && window.document?.getElementById('actions')?.children.length));
       progressDialog.close();
       await cancelling;
       result.cancellation = {cancelled: progressState.cancelled, status: progressState.rows[0].status};
       if (!result.cancellation.cancelled || result.cancellation.status !== strings.cancelled) throw new Error('Closing a running dialog did not cancel');
-      const buttonCancelling = MLRuntime.run(win, 'fix');
+      const buttonCancelling = MLRuntime.run(win, 'update');
       const cancelDialog = await wait(() => [...MLRuntime.dialogs].find(window => !window.closed && window.arguments?.[0] === progressState && window.document?.getElementById('actions')?.children.length));
       cancelDialog.document.getElementById('actions').firstElementChild.dispatchEvent(new cancelDialog.Event('command'));
       await buttonCancelling;
@@ -541,7 +555,10 @@ startup = async function(data) {
       await win.ZoteroPane.selectItem(preprint.id);
       MLRuntime.finder = {find:async () => ({candidates:[{source:'OpenReview',publicationEvidence:'index',title:'Host Test Preprint',authors:['Zhi Lu'],venue:'ICLR 2026',url:'https://openreview.net/forum?id=fixture'}],warnings:[],answered:1})};
       MLRuntime.retriever = {candidate:async () => ({itemType:'conferencePaper',title:'HOST TEST PREPRINT',proceedingsTitle:'ICLR 2026',url:'https://openreview.net/forum?id=fixture',creators:[{firstName:'Zhi',lastName:'Lu',creatorType:'author'}]})};
-      await MLRuntime.run(win, 'fix');
+      const realPDFUpdate = MLRuntime.updatePDF;
+      // Keep metadata fixtures offline. Native PDF scenarios below exercise downloads.
+      MLRuntime.updatePDF = async () => "skipped";
+      await MLRuntime.run(win, 'update');
       result.upgrade = {id:preprint.id, key:preprint.key, type:preprint.itemType, title:preprint.getField('title'), DOI:preprint.getField('DOI')};
       if (preprint.id !== originalID || preprint.key !== originalKey || preprint.itemType !== 'conferencePaper' || preprint.getField('title') !== 'Host Test Preprint' || preprint.getField('DOI') || !preprint.getField('extra').includes('Preprint DOI: 10.48550/arXiv.2501.01234') || preprint.getCreators()[0].lastName !== 'LU') throw new Error('In-place DOI-free upgrade did not preserve user values');
       for (const window of [...MLRuntime.dialogs]) window.close();
@@ -571,7 +588,15 @@ startup = async function(data) {
       const originalTitlePrefs = JSON.stringify(win.ZoteroPane.itemsView._getColumnPrefs().title);
       replace.checked = false;
       replace.dispatchEvent(new settings.Event('command'));
-      if (view._renderCell !== MLHostNativeRenderer || await renderPublication(toggleEntry) !== 'IEEE Transactions on Mobile Computing') throw new Error('Disabling did not restore native rendering');
+      if (!renderTitle().querySelector('msub') || await renderPublication(toggleEntry) !== 'IEEE Transactions on Mobile Computing') throw new Error('Publication toggle affected title math');
+      const mathToggle = settings.document.getElementById('ml-title-math');
+      if (!mathToggle.checked) throw new Error('Title math must be enabled by default');
+      mathToggle.checked = false;
+      mathToggle.dispatchEvent(new settings.Event('command'));
+      if (view._renderCell !== MLHostNativeRenderer || !renderTitle().textContent.includes('$')) throw new Error('Disabling both displays did not restore native rendering');
+      mathToggle.checked = true;
+      mathToggle.dispatchEvent(new settings.Event('command'));
+      if (!renderTitle().querySelector('msub')) throw new Error('Title math toggle did not redraw');
       const nativeVisibility = view._getColumns().find(col => col.dataKey === 'publicationTitle').hidden;
       replace.checked = true;
       replace.dispatchEvent(new settings.Event('command'));
@@ -599,7 +624,7 @@ startup = async function(data) {
         await MLRuntime.network(MLRuntime.operation).json(${JSON.stringify(slowURL.replace("/pending", "/blocked"))});
         throw new Error('Expected a blocked JSON response');
       }};
-      await MLRuntime.run(win, 'fix');
+      await MLRuntime.run(win, 'update');
       result.cvpr = {publication:cvpr.getField('proceedingsTitle'),conference:cvpr.getField('conferenceName'),date:cvpr.getField('date')};
       if (result.cvpr.publication !== 'Proceedings of the IEEE/CVF Conference on Computer Vision and Pattern Recognition' || result.cvpr.conference !== 'My existing CVPR event' || result.cvpr.date !== '2026' || cvpr.getField('title') !== 'My Hand Edited CVPR TITLE') throw new Error('CVPR full-name normalization failed');
       if (!progressState.rows[0].detail.includes(strings.apiBlocked)) throw new Error('Native HTML API response was not classified as blocked');
@@ -611,7 +636,7 @@ startup = async function(data) {
         cvpr.setField('proceedingsTitle', venue);
         await cvpr.saveTx();
         MLRuntime.retriever = {retrieveCurrent:async () => ({metadata:cvpr.toJSON(),source:'DOI',warnings:[]})};
-        await MLRuntime.run(win, 'fix');
+        await MLRuntime.run(win, 'update');
         if (cvpr.getField('proceedingsTitle') !== result.cvpr.publication || cvpr.getField('conferenceName') !== result.cvpr.conference || cvpr.getField('date') !== '2026' || cvpr.id !== identity.id || cvpr.key !== identity.key) throw new Error('Generic venue normalization changed the event, date or identity');
       }
       result.venueVariants = true;
@@ -631,7 +656,7 @@ startup = async function(data) {
       cvpr.setField('proceedingsTitle', 'Conference on computer vision and pattern recognition 2026');
       await cvpr.saveTx();
       MLRuntime.retriever = {retrieveCurrent:async () => ({metadata:{itemType:'conferencePaper',title:cvpr.getField('title').toLowerCase(),DOI:cvpr.getField('DOI'),proceedingsTitle:'Conference on computer vision and pattern recognition 2026',conferenceName:'CVPR'},source:'DOI',warnings:[]})};
-      await MLRuntime.run(win, 'fix');
+      await MLRuntime.run(win, 'update');
       result.proceedingsRepair = cvpr.getField('proceedingsTitle') === cvpr.getField('conferenceName');
       if (!result.proceedingsRepair) throw new Error('Misplaced proceedings value did not repair the publication field');
       for (const window of [...MLRuntime.dialogs]) window.close();
@@ -653,7 +678,7 @@ startup = async function(data) {
         if (candidate.source !== 'Google Scholar' || candidate.doi !== '10.1000/host-scholar') throw new Error('Scholar did not resolve the published DOI');
         return {itemType:'conferencePaper',publicationEvidence:'identifier',title:'SCHOLAR HOST TEST PAPER',DOI:candidate.doi,proceedingsTitle:'CVPR 2026',creators:scholarItem.getCreators()};
       }};
-      await MLRuntime.run(win, 'fix');
+      await MLRuntime.run(win, 'update');
       result.scholar = {requests:scholarCalls.filter(url => url.startsWith('https://scholar.google.com/')).length,type:scholarItem.itemType,DOI:scholarItem.getField('DOI'),id:scholarItem.id};
       if (result.scholar.requests !== 1 || result.scholar.type !== 'conferencePaper' || result.scholar.DOI !== '10.1000/host-scholar' || scholarItem.id !== scholarID || scholarItem.getField('title') !== 'Scholar Host Test Paper') throw new Error('Native Scholar discovery or in-place DOI upgrade failed');
       MLRuntime.request = scholarRequest;
@@ -678,7 +703,7 @@ startup = async function(data) {
         };
         MLRuntime.finder = genericPublisher ? {find:async()=>({candidates:[],warnings:[],answered:1})} : undefined;
         MLRuntime.retriever = undefined;
-        await MLRuntime.run(win, 'fix');
+        await MLRuntime.run(win, 'update');
         const repairKey = genericPublisher ? 'genericBibliographyTypeRepair' : 'bibliographyTypeRepair';
         result[repairKey] = {type:mislabeled.itemType,venue:mislabeled.getField('proceedingsTitle'),requests:bibliographyCalls.length,status:MLRuntime.progressState.rows.at(-1).status};
         if (mislabeled.itemType !== 'conferencePaper' || mislabeled.getField('proceedingsTitle') !== 'International Conference on Learning Representations' || mislabeled.id !== mislabeledIdentity.id || mislabeled.key !== mislabeledIdentity.key || result[repairKey].status !== strings.updated || bibliographyCalls.length !== 2) throw new Error('Native linked-bibliography type correction failed: ' + JSON.stringify(result[repairKey]));
@@ -687,6 +712,43 @@ startup = async function(data) {
 
       }
       MLRuntime.finder = undefined;
+      // Reproduce both imports of the reported CVPR paper without a live publisher.
+      try {
+        const title = 'Seeing Through the Noise: Improving Infrared Small Target Detection and Segmentation from Noise Suppression Perspective';
+        const page = 'https://openaccess.thecvf.com/content/CVPR2026/html/Yuan_Seeing_Through_the_Noise_Improving_Infrared_Small_Target_Detection_and_CVPR_2026_paper.html';
+        const pdf = page.replace('/html/', '/papers/').replace('.html', '.pdf');
+        const venue = 'Proceedings of the IEEE/CVF Conference on Computer Vision and Pattern Recognition (CVPR)';
+        const authors = 'Yuan, Maoxun and Meng, Duanni and Xi, Ziteng and Zhao, Tianyi and Zhao, Shiji and Dai, Yimian and Wei, Xingxing';
+        const html = '<meta name="citation_title" content="' + title + '"><meta name="citation_author" content="Yuan, Maoxun"><meta name="citation_pdf_url" content="' + ${JSON.stringify(slowURL.replace("/pending", "/pdf-current"))} + '"><div class="bibref pre-white-space">@InProceedings{Yuan_2026_CVPR,author={' + authors + '},title={' + title + '},booktitle={' + venue + '},month={June},year={2026},pages={27783-27792}}</div>';
+        MLRuntime.updatePDF = realPDFUpdate;
+        MLRuntime.request = async (url, operation, type) => {
+          if (url === page && type === 'document') return Zotero.HTTP.wrapDocument(new win.DOMParser().parseFromString(html,'text/html'),page);
+          if (url === 'https://openaccess.thecvf.com/CVPR2026?day=all') return '<dt class="ptitle"><a href="' + page + '">' + title + '</a></dt>';
+          throw new Error('Offline source: ' + url);
+        };
+        result.cvprImports = [];
+        const paper = new Zotero.Item('preprint');
+        paper.setField('title', title);
+        paper.setCreators([{firstName:'Maoxun',lastName:'Yuan',creatorType:'author'}]);
+        paper.setField('date','2026-02-24');
+        paper.setField('url','https://arxiv.org/abs/2508.06878');
+        paper.setField('DOI','10.48550/arXiv.2508.06878');
+        paper.setField('repository','arXiv');
+        paper.setField('extra','arXiv:2508.06878 [cs.CV]');
+        await paper.saveTx();
+        await win.ZoteroPane.selectItem(paper.id);
+        await MLRuntime.run(win,'update');
+        const row = MLRuntime.progressState.rows.at(-1);
+        if (row.status !== strings.updated || row.pdfStatus !== strings.pdfUpdated || paper.getAttachments().length !== 1 ||
+            paper.itemType !== 'conferencePaper' || paper.getField('url') !== page || paper.getField('publisher') === 'arXiv' ||
+            paper.getField('DOI') || !paper.getField('proceedingsTitle').includes('Computer Vision') ||
+            paper.getField('pages') !== '27783-27792' || paper.getCreators().length !== 7) throw new Error('CVPR update failed: ' + JSON.stringify([row,paper.toJSON()]));
+        result.cvprImports.push('update');
+        for (const window of [...MLRuntime.dialogs]) window.close();
+      } finally {
+        MLRuntime.request = scholarRequest;
+        MLRuntime.updatePDF = async () => "skipped";
+      }
       // Use official conference records when DOI and OpenReview lookup cannot help.
       const conferenceRequest = MLRuntime.request;
       result.conferenceOfficialFallback = [];
@@ -728,14 +790,14 @@ startup = async function(data) {
         MLRuntime.finder = undefined;
         MLRuntime.retriever = undefined;
         await win.ZoteroPane.selectItem(paper.id);
-        await MLRuntime.run(win, 'fix');
+        await MLRuntime.run(win, 'update');
         const row = MLRuntime.progressState.rows.at(-1);
         const expectedVenue = fixture.conference + ' 2026';
         if (row.status !== strings.updated || paper.itemType !== 'conferencePaper' || paper.getField('proceedingsTitle') !== expectedVenue || paper.getField('url') !== pageURL || paper.getField('DOI') || paper.getCreators().length !== fixture.authors.length || paper.id !== identity.id || paper.key !== identity.key || !paper.hasTag('keep-conference-tag') || !paper.getNotes().includes(note.id)) throw new Error(fixture.conference + ' official fallback failed: ' + JSON.stringify(row));
         if (fixture.extra && requests.some(url => url !== pageURL && url !== 'https://' + fixture.host + '/virtual/2026/papers.html')) throw new Error('Local conference hint contacted unnecessary sources: ' + JSON.stringify(requests));
         for (const window of [...MLRuntime.dialogs]) window.close();
         requests.length = 0;
-        await MLRuntime.run(win, 'fix');
+        await MLRuntime.run(win, 'update');
         if (MLRuntime.progressState.rows.at(-1).status !== strings.noChanges || requests.some(url => url !== pageURL && url !== 'https://' + fixture.host + '/virtual/2026/papers.html')) throw new Error(fixture.conference + ' repeat lookup changed the item or searched again');
         result.conferenceOfficialFallback.push({conference:fixture.conference,updated:true,repeated:true,identityPreserved:true,noteAndTagPreserved:true});
         for (const window of [...MLRuntime.dialogs]) window.close();
@@ -769,7 +831,7 @@ startup = async function(data) {
           throw new Error('HTTP 429: unavailable source');
         };
         await win.ZoteroPane.selectItem(paper.id);
-        await MLRuntime.run(win, 'fix');
+        await MLRuntime.run(win, 'update');
         const row = MLRuntime.progressState.rows.at(-1);
         if (row.status !== strings.updated || paper.itemType !== 'conferencePaper' || paper.getField('proceedingsTitle') !== 'NeurIPS 2024 Workshop RBFM' || paper.getField('url') !== 'https://openreview.net/forum?id=iSL0FHZStr' || paper.getField('DOI') || paper.getCreators().length !== 4 || paper.id !== identity.id || paper.key !== identity.key || !paper.hasTag('keep-workshop-tag') || requests.some(url => url.includes('/notes?id='))) throw new Error('RBFM search BibTeX fallback failed: ' + JSON.stringify(row));
         result.openReviewSearchBibtex = {updated:true,identityPreserved:true,forumRequests:0,authors:paper.getCreators().length};
@@ -812,13 +874,13 @@ startup = async function(data) {
         MLRuntime.finder = undefined;
         MLRuntime.retriever = undefined;
         await win.ZoteroPane.selectItem(paper.id);
-        await MLRuntime.run(win, 'fix');
+        await MLRuntime.run(win, 'update');
         const row = MLRuntime.progressState.rows.at(-1);
         const venue = paper.getField(journal ? 'publicationTitle' : 'proceedingsTitle');
         if (row.status !== strings.updated || paper.itemType !== type || venue !== (journal ? 'Regional Methods Journal' : 'Proceedings of the Unlisted Systems Meeting') || paper.getField('url') !== pageURL || paper.getField('DOI') || paper.getField('volume') !== '7' || !/^11[-–]19$/.test(paper.getField('pages')) || paper.id !== identity.id || paper.key !== identity.key || !paper.hasTag('keep-generic-tag') || !paper.getNotes().includes(note.id)) throw new Error('Generic DOI-free update failed: ' + JSON.stringify({type,venue,row,paper:paper.toJSON()}));
         for (const window of [...MLRuntime.dialogs]) window.close();
         requests.length = 0;
-        await MLRuntime.run(win, 'fix');
+        await MLRuntime.run(win, 'update');
         if (MLRuntime.progressState.rows.at(-1).status !== strings.noChanges || requests.some(url => url !== paper.getField('url') && !url.startsWith('https://export.arxiv.org/api/query?') && !url.startsWith('https://api.crossref.org/') && !url.startsWith('https://api.openalex.org/'))) throw new Error('Generic DOI-free repeat lookup changed the item or searched again: ' + JSON.stringify(requests));
         result.genericDOIFree.push({type,venue,repeated:true,identityPreserved:true,noteAndTagPreserved:true});
         for (const window of [...MLRuntime.dialogs]) window.close();
@@ -850,7 +912,7 @@ startup = async function(data) {
         MLRuntime.finder = undefined;
         MLRuntime.retriever = undefined;
         await win.ZoteroPane.selectItem(paper.id);
-        await MLRuntime.run(win, 'fix');
+        await MLRuntime.run(win, 'update');
         if (JSON.stringify(paper.toJSON()) !== baseline || paper.itemType !== 'preprint') throw new Error('Publication evidence or given-name guard wrote an unverified item');
         result.publicationEvidenceGuards.push(kind);
         for (const window of [...MLRuntime.dialogs]) window.close();
@@ -877,7 +939,7 @@ startup = async function(data) {
         await win.ZoteroPane.selectItem(paper.id);
         MLRuntime.finder = {find:async () => ({candidates:[],warnings:[],answered:1})};
         MLRuntime.retriever = {retrieveCurrent:async () => {throw new Error('Offline fixture');}};
-        await MLRuntime.run(win, 'fix');
+        await MLRuntime.run(win, 'update');
         if (paper.itemType !== expected || paper.id !== identity.id || paper.key !== identity.key || paper.getField('title') !== 'Local Type Host Paper') throw new Error('Local type repair failed: ' + type + ' -> ' + paper.itemType);
         if (expected === 'conferencePaper' && paper.getField('proceedingsTitle') !== venue) throw new Error('Conference container was lost');
         if (url && paper.getField('url') !== url) throw new Error('Source URL was lost');
@@ -922,7 +984,7 @@ startup = async function(data) {
           Zotero.Translate.Web = FixtureTranslation;
           MLRuntime.finder = undefined;
           MLRuntime.retriever = undefined;
-          await MLRuntime.run(win, 'fix');
+          await MLRuntime.run(win, 'update');
           if (officialCalls.length !== 1 || officialItem.id !== id || officialItem.key !== key || officialItem.itemType !== 'conferencePaper' || officialItem.getField('title') !== 'Official Host Test Paper' || officialItem.getField('DOI') !== (withDOI ? '10.52202/host-publication' : '') || officialItem.getField('abstractNote') !== metadata.abstractNote) throw new Error('Official source shortcut or DOI-free update failed');
           result.official.push({withDOI,requests:officialCalls.length,type:officialItem.itemType,DOI:officialItem.getField('DOI')});
           for (const window of [...MLRuntime.dialogs]) window.close();
@@ -950,7 +1012,7 @@ startup = async function(data) {
         Zotero.Translate.Web = originalWeb;
         MLRuntime.finder = undefined;
         MLRuntime.retriever = undefined;
-        await MLRuntime.run(win, 'fix');
+        await MLRuntime.run(win, 'update');
         result.revisionDateUpgrade = {type:revised.itemType,date:revised.getField('date'),DOI:revised.getField('DOI'),venue:revised.getField('proceedingsTitle'),status:MLRuntime.progressState.rows.at(-1).status};
         if (revised.itemType !== 'conferencePaper' || revised.getField('date') !== '2024' || revised.getField('DOI') !== '10.1000/revision-host' || revised.id !== revisedIdentity.id || revised.key !== revisedIdentity.key || result.revisionDateUpgrade.status !== strings.updated) throw new Error('Revision date blocked an earlier publication: ' + JSON.stringify(result.revisionDateUpgrade));
         for (const window of [...MLRuntime.dialogs]) window.close();
@@ -977,7 +1039,7 @@ startup = async function(data) {
           if (url === 'https://api2.openreview.net/notes?id=kPcY8AfCgk') return JSON.stringify({notes:[{id:'kPcY8AfCgk',content:{title:{value:rorTitle},authors:{value:['Mayur Kulkarni']},venue:{value:'AICity Oral'},venueid:{value:'thecvf.com/ECCV/2026/Workshop/AICity'},_bibtex:{value:'@inproceedings{ror,title={' + rorTitle + '},author={Kulkarni, Mayur},booktitle={AICity Oral},year={2026}}'}}}]});
           throw new Error('Offline workshop fixture: ' + url);
         };
-        await MLRuntime.run(win, 'fix');
+        await MLRuntime.run(win, 'update');
         result.rorWorkshop = {venue:ror.getField('proceedingsTitle'),display:await renderPublication(ror),status:MLRuntime.progressState.rows.at(-1).status};
         if (result.rorWorkshop.venue !== 'ECCV 2026 Workshop AICity' || result.rorWorkshop.display !== 'ECCV 2026 Workshop AICity' || result.rorWorkshop.status !== strings.updated || ror.id !== rorIdentity.id || ror.key !== rorIdentity.key || ror.getField('title') !== rorTitle || ror.getCreators()[0].lastName !== 'Kulkarni') throw new Error('OpenReview workshop repair failed: ' + JSON.stringify(result.rorWorkshop));
         for (const window of [...MLRuntime.dialogs]) window.close();
@@ -985,12 +1047,91 @@ startup = async function(data) {
         MLRuntime.request = rorRequest;
       }
 
+      MLRuntime.updatePDF = realPDFUpdate;
       const pdfItem = new Zotero.Item('journalArticle');
       pdfItem.setField('title', ${JSON.stringify(pdfTitle)});
       pdfItem.setField('DOI', ${JSON.stringify(pdfDOI)});
       pdfItem.setField('publicationTitle', 'IEEE Transactions on Multimedia');
       pdfItem.setField('url', 'https://ieeexplore.ieee.org/document/11523638/');
       await pdfItem.saveTx();
+      const findSetting = settings.document.getElementById('ml-find-full-text');
+      const browserSetting = settings.document.getElementById('ml-open-blocked');
+      if (!findSetting.checked || browserSetting.checked) throw new Error('Unexpected full text defaults');
+      const findCommand = doc.querySelector('#zotero-itemmenu .zotero-menuitem-find-file');
+      const originalFind = win.ZoteroPane.findFilesForSelectedItems;
+      const originalLaunch = Zotero.launchURL;
+      const originalOA = Zotero.Utilities.Internal.getOpenAccessPDFURLs;
+      const originalNativeFiles = Zotero.Attachments.addAvailableFiles;
+      const beforeFullTextRequest = MLRuntime.request;
+      try {
+        const opened = [];
+        let nativeCalls = 0;
+        Zotero.launchURL = url => opened.push(url);
+        win.ZoteroPane.findFilesForSelectedItems = () => {nativeCalls++};
+        Zotero.Utilities.Internal.getOpenAccessPDFURLs = async () => [];
+        MLRuntime.request = async () => { throw new Error('HTTP 403'); };
+        await win.ZoteroPane.selectItem(pdfItem.id);
+        await win.ZoteroPane.buildItemContextMenu();
+        findSetting.checked = false;
+        findSetting.dispatchEvent(new settings.Event('command'));
+        findCommand.doCommand();
+        await wait(() => nativeCalls || MLRuntime.busy);
+        if (nativeCalls !== 1 || MLRuntime.busy) throw new Error('Find Full Text did not return to Zotero: ' + JSON.stringify({nativeCalls,busy:MLRuntime.busy,pref:Zotero.Prefs.get('extensions.zotero.metadata-linter.findFullText',true),menu:findCommand.outerHTML}));
+        findSetting.checked = true;
+        findSetting.dispatchEvent(new settings.Event('command'));
+        findCommand.doCommand();
+        await wait(() => MLRuntime.progressWindow?.document.querySelector('.open-article') || nativeCalls>1);
+        if (nativeCalls !== 1) throw new Error('Native full text command was not intercepted');
+        const button = await wait(() => MLRuntime.progressWindow?.document.querySelector('.open-article'));
+        if (opened.length || !button.getBoundingClientRect().width) throw new Error('Browser fallback was not manual by default');
+        button.click();
+        if (opened.length !== 1 || opened[0] !== 'https://doi.org/' + pdfItem.getField('DOI')) throw new Error('Wrong browser link: ' + JSON.stringify(opened));
+        for (const window of [...MLRuntime.dialogs]) window.close();
+        browserSetting.checked = true;
+        browserSetting.dispatchEvent(new settings.Event('command'));
+        await MLRuntime.run(win,'pdf');
+        if (opened.length !== 2 || opened[0] !== opened[1]) throw new Error('Single-item browser handoff failed');
+        for (const window of [...MLRuntime.dialogs]) window.close();
+        const pmcItem = new Zotero.Item("journalArticle");
+        pmcItem.setField("title", "PMCID-only host test");
+        pmcItem.setField("PMCID", "PMC1234567");
+        await pmcItem.saveTx();
+        const nativeItems = [];
+        Zotero.Attachments.addAvailableFiles = async items => nativeItems.push(...items.map(item => item.id));
+        await win.ZoteroPane.itemsView.selectItems([pdfItem.id,pmcItem.id]);
+        await win.ZoteroPane.buildItemContextMenu();
+        findCommand.doCommand();
+        await wait(() => MLRuntime.progressWindow?.document.querySelector('.open-article') || nativeCalls > 1);
+        const mixedRows = MLRuntime.progressState?.rows;
+        if (nativeCalls !== 1 || nativeItems.length !== 1 || nativeItems[0] !== pmcItem.id || mixedRows?.length !== 1 || mixedRows[0].itemID !== pdfItem.id || opened.length !== 2) throw new Error('Mixed Find Full Text selection was not partitioned: ' + JSON.stringify({nativeCalls,nativeItems,mixedRows,opened}));
+        for (const window of [...MLRuntime.dialogs]) window.close();
+        await win.ZoteroPane.selectItem(pmcItem.id);
+        await win.ZoteroPane.buildItemContextMenu();
+        findCommand.doCommand();
+        await wait(() => nativeCalls === 2);
+        browserSetting.checked = false;
+        browserSetting.dispatchEvent(new settings.Event('command'));
+        const openItem = new Zotero.Item("journalArticle");
+        openItem.setField("title", "Open access fallback host test");
+        openItem.setField("DOI", "10.1000/open-host");
+        await openItem.saveTx();
+        await win.ZoteroPane.selectItem(openItem.id);
+        const openURL = ${JSON.stringify(slowURL.replace("/pending", "/pdf-current"))};
+        Zotero.Utilities.Internal.getOpenAccessPDFURLs = async doi => doi === openItem.getField("DOI") ? [{url:openURL,version:"acceptedVersion"}] : [];
+        await win.ZoteroPane.buildItemContextMenu();
+        findCommand.doCommand();
+        await wait(() => MLRuntime.progressState?.rows.at(-1)?.itemID === openItem.id && !MLRuntime.busy);
+        const [openFile] = Zotero.Items.get(openItem.getAttachments());
+        if (openItem.getAttachments().length !== 1 || openFile.getField("url") !== openURL || !await openFile.fileExists() || opened.length !== 2) throw new Error("Failed to attach open copy: " + JSON.stringify(MLRuntime.progressState.rows.at(-1)));
+        for (const window of [...MLRuntime.dialogs]) window.close();
+        result.fullText = {nativeRestored:true,intercepted:true,manual:true,automatic:true,mixed:true,openCopy:true};
+      } finally {
+        win.ZoteroPane.findFilesForSelectedItems = originalFind;
+        Zotero.launchURL = originalLaunch;
+        Zotero.Utilities.Internal.getOpenAccessPDFURLs = originalOA;
+        Zotero.Attachments.addAvailableFiles = originalNativeFiles;
+        MLRuntime.request = beforeFullTextRequest;
+      }
       const oldPDFPath = ${JSON.stringify(join(root, "old.pdf"))};
       await IOUtils.writeUTF8(oldPDFPath, ${JSON.stringify(pdfFixture("Original PDF"))});
       const oldPDF = await Zotero.Attachments.importFromFile({file:oldPDFPath,parentItemID:pdfItem.id,contentType:'application/pdf'});
@@ -1087,10 +1228,8 @@ startup = async function(data) {
           MLRuntime.finder = {find:async () => ({candidates:[{source:'arXiv',publicationEvidence:'identifier',title:paper.getField('title'),doi:${JSON.stringify(pdfDOI)},linked:true}],warnings:[],answered:1})};
           MLRuntime.retriever = {candidate:async () => ({itemType:publishedType,title:paper.getField('title'),DOI:${JSON.stringify(pdfDOI)},url:'https://ieeexplore.ieee.org/document/11523638/',publicationTitle:publishedType==='journalArticle'?'IEEE Transactions on Multimedia':undefined,proceedingsTitle:publishedType==='conferencePaper'?'ICLR 2026':undefined,creators:paper.getCreators()})};
           await win.ZoteroPane.selectItem(paper.id);
-          await MLRuntime.run(win, 'fix');
-          if (manuscript.deleted || pdfRequests !== requestsBefore) throw new Error('Fix unexpectedly updated PDF');
-          await MLRuntime.run(win, 'pdf');
-          if (paper.itemType !== publishedType || paper.id !== identity.id || paper.key !== identity.key || manuscript.deleted === annotated || paper.getAttachments().length !== 1 || ((await paper.getBestAttachment()).id === manuscript.id) !== annotated || MLRuntime.progressState.rows.at(-1).status !== (annotated ? strings.noChanges : strings.updated) || (!annotated && MLRuntime.progressState.rows.at(-1).pdfStatus !== strings.pdfUpdated) || (annotated && pdfRequests !== requestsBefore)) throw new Error('Formal publication did not replace the manuscript: ' + JSON.stringify(MLRuntime.progressState.rows.at(-1)));
+          await MLRuntime.run(win, 'update');
+          if (paper.itemType !== publishedType || paper.id !== identity.id || paper.key !== identity.key || manuscript.deleted === annotated || paper.getAttachments().length !== 1 || ((await paper.getBestAttachment()).id === manuscript.id) !== annotated || MLRuntime.progressState.rows.at(-1).status !== strings.updated || (!annotated && MLRuntime.progressState.rows.at(-1).pdfStatus !== strings.pdfUpdated) || (annotated && pdfRequests !== requestsBefore)) throw new Error('Formal publication did not replace the manuscript: ' + JSON.stringify(MLRuntime.progressState.rows.at(-1)));
           for (const window of [...MLRuntime.dialogs]) window.close();
         }
         result.formalPDFReplacesPreprint = true;
@@ -1165,6 +1304,7 @@ startup = async function(data) {
         MLRuntime.request = arxivRequest;
         Zotero.HTTP.download = arxivDownload;
       }
+      MLRuntime.updatePDF = async () => "skipped";
       const cachedItem = new Zotero.Item('journalArticle');
       cachedItem.setField('title', 'Native Cache Host Paper');
       cachedItem.setField('DOI', '10.1000/cache-host');
@@ -1175,9 +1315,9 @@ startup = async function(data) {
         if (json.record !== 'cached') throw new Error('Cached JSON response changed');
         return {metadata:cachedItem.toJSON(),source:'DOI',warnings:[]};
       }};
-      await MLRuntime.run(win, 'fix');
+      await MLRuntime.run(win, 'update');
       for (const window of [...MLRuntime.dialogs]) window.close();
-      await MLRuntime.run(win, 'fix');
+      await MLRuntime.run(win, 'update');
       for (const window of [...MLRuntime.dialogs]) window.close();
       result.nativeJSONCache = true;
 
@@ -1195,11 +1335,11 @@ startup = async function(data) {
         if (paper.id === batch[1].id) throw new Error('HTTP 429: Too Many Requests');
         return {metadata:{...paper.toJSON(),abstractNote:'Filled in batch'},source:'DOI',warnings:[]};
       }};
-      const batchRunning = MLRuntime.run(win, 'fix');
+      const batchRunning = MLRuntime.run(win, 'update');
       const batchDialog = await wait(() => [...MLRuntime.dialogs].find(window => !window.closed && window.arguments?.[0] === progressState && window.document?.querySelector('.virtualized-table .row')));
       await win.ZoteroPane.itemsView.selectItems(batch.map(paper => paper.id));
-      await MLRuntime.run(win, 'fix');
-      await MLRuntime.run(win, 'fix');
+      await MLRuntime.run(win, 'update');
+      await MLRuntime.run(win, 'update');
       const batchDoc = batchDialog.document;
       const cancelButton = batchDoc.getElementById('actions').firstElementChild;
       result.queue = {total:progressState.total,windows:[...MLRuntime.dialogs].filter(window => !window.closed).length,waiting:progressState.rows.filter(row => row.status === strings.waiting).length,native:cancelButton.namespaceURI === 'http://www.mozilla.org/keymaster/gatekeeper/there.is.only.xul',appearance:batchDialog.getComputedStyle(cancelButton).MozAppearance};
@@ -1252,28 +1392,26 @@ startup = async function(data) {
       result.coalescedProgress = true;
       result.progressProblemsAndSorting = true;
       await win.ZoteroPane.selectItem(batch[0].id);
-      await MLRuntime.run(win, 'fix');
+      await MLRuntime.run(win, 'update');
       await wait(() => batchDoc.querySelectorAll('.virtualized-table .row').length === 4);
       if (batchDialog.closed || [...MLRuntime.dialogs].filter(window => !window.closed).length !== 1 || progressState.rows.length !== 4 || batchDoc.querySelectorAll('.virtualized-table .row').length !== 4) throw new Error('Completed window was not reused with history retained');
       let finishLookup;
       const lookupGate = new Promise(resolve => { finishLookup = resolve; });
       const previousRetriever = MLRuntime.retriever;
       MLRuntime.retriever = {retrieveCurrent: async paper => {await lookupGate;return previousRetriever.retrieveCurrent(paper);}};
-      const mixed = MLRuntime.run(win, 'fill');
+      const queuedUpdate = MLRuntime.run(win, 'update');
       const showActions = () => doc.getElementById('zotero-itemmenu').dispatchEvent(new win.Event('popupshowing'));
       showActions();
-      const repairAction = doc.getElementById('metadata-linter-fix');
       try {
-        if (!menu.disabled || repairAction.disabled || doc.getElementById('metadata-linter-pdf').disabled) throw new Error('Busy menu did not distinguish new and queued actions');
-        repairAction.dispatchEvent(new win.Event('command', {bubbles:true}));
-        await wait(()=>progressState.rows.length === 6);
-        showActions();
-        if (!repairAction.disabled || progressState.rows.length !== 6) throw new Error('Queued action still enabled: ' + JSON.stringify({rows:progressState.rows.map(row=>row.action),disabled:repairAction.disabled,selected:win.ZoteroPane.getSelectedItems().map(item=>item.id)}));
+        if (!menu.disabled) throw new Error('Busy menu did not disable an already queued item');
+        menu.dispatchEvent(new win.Event('command', {bubbles:true}));
+        await new Promise(resolve => setTimeout(resolve, 40));
+        if (progressState.rows.length !== 5) throw new Error('Duplicate update was queued: ' + JSON.stringify({rows:progressState.rows.map(row=>row.action),selected:win.ZoteroPane.getSelectedItems().map(item=>item.id)}));
       } finally { finishLookup(); }
-      await mixed;
+      await queuedUpdate;
       MLRuntime.retriever = previousRetriever;
-      if(progressState.rows.slice(-2).some(row=>row.status!==strings.noChanges) || progressState.rows.at(-2).action!==strings.fill || progressState.rows.at(-1).action!==strings.fix)throw new Error('Mixed actions did not settle in order');
-      await wait(()=>batchDoc.getElementById('content').textContent.includes(strings.fill));
+      if (progressState.rows.at(-1).status !== strings.noChanges || progressState.rows.at(-1).action !== strings.update) throw new Error('Queued update did not settle with the current action');
+      await wait(()=>batchDoc.getElementById('content').textContent.includes(strings.update));
       batchDoc.getElementById('actions').firstElementChild.dispatchEvent(new batchDialog.Event('command'));
       await wait(() => batchDialog.closed);
       const doiRepair = new Zotero.Item('journalArticle');
@@ -1284,35 +1422,21 @@ startup = async function(data) {
       await win.ZoteroPane.selectItem(doiRepair.id);
       MLRuntime.finder = {find:async () => {throw new Error('Unexpected title discovery');}};
       MLRuntime.retriever = {retrieveCurrent:async () => ({source:'DOI',warnings:[],metadata:{itemType:'conferencePaper',title:'Hypercorrelation Squeeze for Few-Shot Segmentation',DOI:doiRepair.getField('DOI'),proceedingsTitle:'ICCV 2021',creators:doiRepair.getCreators(),publicationEvidence:'identifier'}})};
-      await MLRuntime.run(win, 'fix');
+      await MLRuntime.run(win, 'update');
       if (doiRepair.getField('title') !== 'Hypercorrelation Squeeze for Few-Shot Segmentation' || doiRepair.itemType !== 'conferencePaper') throw new Error('Exact DOI did not repair the damaged title');
       result.doiTitleRepair = true;
-      for (const mode of ['fill', 'fix']) {
-        doiRepair.setField('date', '1999');
-        doiRepair.setField('pages', '1-2');
-        doiRepair.setCreators([{firstName:'Wrong',lastName:'Author',creatorType:'author'}]);
-        await doiRepair.saveTx();
-        const beforeExtra = doiRepair.getField('extra');
-        MLRuntime.retriever = {retrieveCurrent:async () => ({source:'DOI',warnings:[],metadata:{itemType:'conferencePaper',title:doiRepair.getField('title'),DOI:doiRepair.getField('DOI'),date:'2021',pages:'6941-6952',publisher:'IEEE',proceedingsTitle:'ICCV 2021',creators:[{firstName:'Juhong',lastName:'Min',creatorType:'author'}],publicationEvidence:'identifier'}})};
-        await MLRuntime.run(win, mode);
-        await doiRepair.reload(null, true);
-        if (doiRepair.getField('date') !== (mode === 'fix' ? '2021' : '1999') || doiRepair.getField('pages') !== (mode === 'fix' ? '6941-6952' : '1-2') || doiRepair.getCreators()[0].lastName !== (mode === 'fix' ? 'Min' : 'Author') || doiRepair.getField('extra') !== beforeExtra) throw new Error(mode + ' did not preserve its field policy');
-      }
-      const defaultAction = settings.document.getElementById('ml-default-action');
-      if (defaultAction.value !== 'fill') throw new Error('Initial default must be Fill');
-      for (const mode of ['fix', 'pdf', 'fill']) {
-        defaultAction.value = mode;
-        defaultAction.dispatchEvent(new settings.Event('command'));
-        if (MLRuntime.defaultAction() !== mode) throw new Error('Default action preference was not saved');
-        const rootPopup = doc.getElementById('zotero-itemmenu');
-        const listeners = Cc['@mozilla.org/eventlistenerservice;1'].getService(Ci.nsIEventListenerService).getListenerInfoFor(rootPopup);
-        for (const listener of listeners.filter(info => info.type === 'popupshowing')) {
-          if (String(listener.listenerObject).includes('refreshDefault')) listener.listenerObject.call(rootPopup, {target:rootPopup});
-        }
-        if (actionNodes()[0].id !== 'metadata-linter-' + mode) throw new Error('Preferred action is not first');
-
-      }
-      result.fixFill = true;
+      doiRepair.setField('date', '1999');
+      doiRepair.setField('pages', '1-2');
+      doiRepair.setCreators([{firstName:'Wrong',lastName:'Author',creatorType:'author'}]);
+      await doiRepair.saveTx();
+      const beforeExtra = doiRepair.getField('extra');
+      MLRuntime.retriever = {retrieveCurrent:async () => ({source:'DOI',warnings:[],metadata:{itemType:'conferencePaper',title:doiRepair.getField('title'),DOI:doiRepair.getField('DOI'),date:'2021',pages:'6941-6952',publisher:'IEEE',proceedingsTitle:'ICCV 2021',creators:[{firstName:'Juhong',lastName:'Min',creatorType:'author'}],publicationEvidence:'identifier'}})};
+      await MLRuntime.run(win, 'update');
+      await doiRepair.reload(null, true);
+      if (doiRepair.getField('date') !== '2021' || doiRepair.getField('pages') !== '6941-6952' || doiRepair.getCreators()[0].lastName !== 'Min' || doiRepair.getField('extra') !== beforeExtra) throw new Error('Update did not apply full metadata while preserving user fields');
+      if (settings.document.getElementById('ml-default-action') || MLRuntime.defaultAction) throw new Error('Obsolete default action control remained');
+      if (actionNodes()[0].id !== 'metadata-linter-update') throw new Error('Update action is not the only plugin entry');
+      result.updateOnly = true;
 
       const dmlnet = new Zotero.Item('journalArticle');
       const dmlTitle = 'DMLNet: Differential Saliency with Multi-Domain Learning Network for Moving Infrared Small Target Detection';
@@ -1329,7 +1453,7 @@ startup = async function(data) {
         return {candidates:[candidate],warnings:[],answered:1};
       }};
       MLRuntime.retriever = {candidate:async () => ({itemType:'journalArticle',title:'DMLNet: Differential Saliency With Multidomain Learning Network for Moving Infrared Small-Target Detection',DOI:'10.1109/LGRS.2026.3708839',publicationTitle:dmlnet.getField('publicationTitle'),creators:[{firstName:'Yi',lastName:'Rong',creatorType:'author'},...dmlnet.getCreators()]})};
-      await MLRuntime.run(win, 'fix');
+      await MLRuntime.run(win, 'update');
       result.dmlnet = {DOI:dmlnet.getField('DOI'),titlePreserved:dmlnet.getField('title') === dmlTitle,status:progressState.rows[0].status};
       if (result.dmlnet.DOI !== '10.1109/LGRS.2026.3708839' || !result.dmlnet.titlePreserved || result.dmlnet.status !== strings.updated) throw new Error('DMLNet compound-word DOI repair failed');
       select.value = 'standard';
@@ -1353,7 +1477,7 @@ startup = async function(data) {
         const id = paper.id, key = paper.key;
         await win.ZoteroPane.selectItem(id);
         MLRuntime.retriever = {retrieveCurrent:async () => ({metadata:paper.toJSON(),source:'DOI',warnings:[]})};
-        await MLRuntime.run(win, 'fix');
+        await MLRuntime.run(win, 'update');
         if (paper.id !== id || paper.key !== key || paper.itemType !== 'conferencePaper' || paper.getField('proceedingsTitle') !== expected || paper.getCreators().some(creator => creator.creatorTypeID === Zotero.CreatorTypes.getID('editor')) || paper.getField('date') !== '2024') throw new Error('Supplementary conference repair failed: ' + venue);
         result.supplementaryConferences.push(paper.getField('proceedingsTitle'));
       }
@@ -1401,7 +1525,7 @@ startup = async function(data) {
         }
         await Promise.all([MLRuntime.request(${JSON.stringify(slowURL)}), MLRuntime.request(${JSON.stringify(slowURL)})]); return {metadata:item.toJSON(),source:'URL',warnings:[]}; }};
       const exitingRuntime = MLRuntime;
-      const pending = exitingRuntime.run(win, 'fix');
+      const pending = exitingRuntime.run(win, 'update');
       await wait(() => requested);
       await new Promise(resolve => setTimeout(resolve, 300));
       const exitStart = Date.now();
@@ -1462,7 +1586,7 @@ try {
     throw new Error("Native HTTP retried failed discovery sources");
   if (!abortedRequests)
     throw new Error("Shutdown did not abort the pending native HTTP request");
-  if (pdfDownloads !== 6 || pdfVersionChecks !== 3 || pdfAborts !== 1)
+  if (pdfDownloads !== 8 || pdfVersionChecks !== 3 || pdfAborts !== 1)
     throw new Error(
       `PDF downloads or cancellation failed: ${pdfDownloads}, ${pdfVersionChecks}, ${pdfAborts}`,
     );

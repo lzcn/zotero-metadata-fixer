@@ -12,10 +12,11 @@ import ccfCatalog from "../data/conferences.json";
 import supplements from "../data/conference-supplements.json";
 import catalogInfo from "../data/conference-catalog.json";
 
+const extensionsById = new Map(
+  supplements.extensions.map((entry) => [entry.id, entry]),
+);
 const catalog = [...ccfCatalog, ...supplements.additions].map((conference) => {
-  const extension = supplements.extensions.find(
-    (entry) => entry.id === conference.id,
-  );
+  const extension = extensionsById.get(conference.id);
   return {
     ...conference,
     aliases: [
@@ -53,6 +54,13 @@ export function conferenceInfo(id: string) {
       }
     : undefined;
 }
+function cloneRules(rules: ConferenceRule[]): ConferenceRule[] {
+  return rules.map((rule) => ({
+    ...rule,
+    aliases: [...rule.aliases],
+    excludeAliases: [...rule.excludeAliases],
+  }));
+}
 export type PublicationStyle = "original" | "standard" | "short";
 export type ConferenceSettings = {
   publicationStyle?: PublicationStyle;
@@ -63,10 +71,9 @@ export type ConferenceSettings = {
 };
 
 export function parseConferenceSettings(stored?: string): ConferenceSettings {
-  const defaults = validateConferenceRules(catalog);
   if (!stored)
     return {
-      rules: defaults,
+      rules: cloneRules(DEFAULT_CONFERENCE_RULES),
       formatPublication: false,
       publicationStyle: "original",
       catalogVersion: CONFERENCE_CATALOG_VERSION,
@@ -90,9 +97,7 @@ export function parseConferenceSettings(stored?: string): ConferenceSettings {
   // Add new bundled conferences during upgrades, preserving edits and deletions.
   if (settings.catalogVersion !== CONFERENCE_CATALOG_VERSION) {
     for (const rule of rules) {
-      const extension = supplements.extensions.find(
-        (entry) => entry.id === rule.id,
-      );
+      const extension = extensionsById.get(rule.id);
       // Refresh untouched bundled aliases; retain explicitly customized aliases.
       if (
         extension &&
@@ -104,7 +109,7 @@ export function parseConferenceSettings(stored?: string): ConferenceSettings {
     }
     const existing = new Set(rules.map((rule) => rule.id));
     rules.push(
-      ...defaults.filter(
+      ...cloneRules(DEFAULT_CONFERENCE_RULES).filter(
         (rule) => !existing.has(rule.id) && !removedRuleIDs.includes(rule.id),
       ),
     );

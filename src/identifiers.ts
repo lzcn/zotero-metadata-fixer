@@ -1,5 +1,15 @@
 import type { Item } from "./model";
 
+export function webURL(value: unknown): string | undefined {
+  if (typeof value !== "string" || !/^https?:\/\//i.test(value)) return;
+  try {
+    const url = new URL(value);
+    if (!url.username && !url.password) return url.href;
+  } catch {
+    return;
+  }
+}
+
 export function cleanDOI(value: string): string | undefined {
   let text = value.trim().replace(/^doi:\s*/i, "");
   try {
@@ -61,7 +71,21 @@ export function conferencePoster(value: string) {
   }
 }
 
+// CVF PDF imports often store the only publication link on the attachment.
+export function cvprArticle(value: string): string | undefined {
+  const match = value.match(
+    /^https?:\/\/openaccess\.thecvf\.com\/content\/CVPR(20\d{2})\/papers\/([^/?#]+_CVPR_\1_paper)\.pdf(?:[?#].*)?$/,
+  );
+  if (match)
+    return `https://openaccess.thecvf.com/content/CVPR${match[1]}/html/${match[2]}.html`;
+}
+
 export function conferenceSiteHint(value: string) {
+  const cvpr = value.match(
+    /\b(?:CVPR|Conference on Computer Vision and Pattern Recognition)\s*[-:]?\s*(20\d{2})\b(?!\s*workshops?)/i,
+  );
+  if (cvpr)
+    return { host: "openaccess.thecvf.com", conference: "CVPR", year: cvpr[1] };
   const match = value.match(
     /\b(NeurIPS|NIPS|ICML|ICLR|(?:Advances in )?Neural Information Processing Systems|International Conference on Machine Learning|International Conference on Learning Representations)\s*[-:]?\s*(20\d{2})\b/i,
   );
@@ -159,7 +183,8 @@ export function identifiers(item: Pick<Item, "getField">) {
     arxivID(url) ||
     arxivID(get("archiveID")) ||
     arxivID(doi || "") ||
-    arxivID(extraValue(extra, "arXiv"));
+    arxivID(extraValue(extra, "arXiv").replace(/\s+\[[^\]]+\]$/, "")) ||
+    arxivID(extraValue(extra, "Preprint URL"));
   const pmid =
     extraValue(extra, "PMID") ||
     url.match(/^https?:\/\/pubmed\.ncbi\.nlm\.nih\.gov\/(\d+)/i)?.[1];

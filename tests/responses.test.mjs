@@ -41,6 +41,14 @@ test("problem summaries distinguish source limits, timeouts and matching failure
   for (const s of [en, zh]) {
     assert.equal(summarizeProblem("", s), "");
     assert.equal(
+      summarizeProblem("https://doi.org/10.1000/403: timeout", s),
+      s.requestTimeout,
+    );
+    assert.equal(
+      summarizeProblem("HTTP 403\nOpen access: timeout", s),
+      s.sourceBlocked,
+    );
+    assert.equal(
       summarizeProblem("OpenAlex: HTTP 429", s),
       `${s.rateLimited}: OpenAlex`,
     );

@@ -28,6 +28,8 @@ export interface Item {
   isEditable(): boolean;
   getField(field: string): string;
   getCreators(): Creator[];
+  getAttachments(): number[];
+  getBestAttachment(): Promise<{ id: number } | false>;
   toJSON(): Metadata;
   setType(type: number): void;
   setField(field: string, value: string): void;

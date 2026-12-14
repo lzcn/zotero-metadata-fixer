@@ -6,7 +6,13 @@ import type {
   Creator,
   PlanOverrides,
 } from "./model";
-import { identifiers, cleanDOI, preprintDOI } from "./identifiers";
+import {
+  identifiers,
+  cleanDOI,
+  preprintDOI,
+  extraValue,
+  arxivID,
+} from "./identifiers";
 
 // Only bibliographic fields may come from a retrieved record.
 export const BIBLIOGRAPHIC_FIELDS = [
@@ -157,6 +163,14 @@ export async function applyPlan(
         (change) => change.field === "itemType",
       );
       if (typeChange) item.setType(host.typeID(String(typeChange.after)));
+      // Zotero maps repository to publisher on conversion.
+      if (
+        publication &&
+        typeChange &&
+        original.repository === "arXiv" &&
+        item.getField("publisher") === original.repository
+      )
+        item.setField("publisher", "");
       for (const change of plan.changes) {
         if (change.field === "itemType") continue;
         if (change.field === "creators")
@@ -170,9 +184,14 @@ export async function applyPlan(
         const ids = identifiers({
           getField: (field) => String(original[field] || ""),
         });
-        if (ids.arXiv) lines.push(`arXiv: ${ids.arXiv}`);
+        if (
+          ids.arXiv &&
+          arxivID(extraValue(extra, "arXiv").split(/\s+/)[0]) !== ids.arXiv
+        )
+          lines.push(`arXiv: ${ids.arXiv}`);
         if (original.url) lines.push(`Preprint URL: ${original.url}`);
-        if (ids.DOI) lines.push(`Preprint DOI: ${ids.DOI}`);
+        if (ids.DOI && preprintDOI(ids.DOI))
+          lines.push(`Preprint DOI: ${ids.DOI}`);
       }
       if (
         !publication &&

@@ -278,10 +278,52 @@ test("arXiv retrieves latest metadata and ignores affiliation text in author nam
   assert.equal(found.metadata.creators[0].lastName, "Lu");
   assert.equal(found.metadata.DOI, "10.48550/arXiv.2501.01234");
   assert.equal(found.candidate.doi, published.DOI);
+  assert.equal(await finder.arxiv("2501.01234"), found);
   linkFallback = true;
-  assert.equal((await finder.arxiv("2501.01234")).candidate.doi, published.DOI);
+  const fallback = await new PublicationFinder({
+    text: async () => "<feed/>",
+    xml: () => document,
+  }).arxiv("2501.01234");
+  assert.equal(fallback.candidate.doi, published.DOI);
   values.id = "http://arxiv.org/abs/2501.99999v3";
-  await assert.rejects(finder.arxiv("2501.01234"), /Conflicting arXiv/);
+  await assert.rejects(
+    new PublicationFinder({
+      text: async () => "<feed/>",
+      xml: () => document,
+    }).arxiv("2501.01234"),
+    /Conflicting arXiv/,
+  );
+});
+
+test("arXiv lookup failures are not cached so a later item can retry", async () => {
+  let calls = 0;
+  const finder = new PublicationFinder({
+    text: async () => {
+      calls++;
+      if (calls === 1) throw new Error("Temporary failure");
+      return "<feed/>";
+    },
+    xml: () => ({
+      getElementsByTagNameNS: () => [
+        {
+          getElementsByTagNameNS: (namespace, field) => {
+            const atom = "http://www.w3.org/2005/Atom";
+            if (field === "id" && namespace === atom)
+              return [{ textContent: "http://arxiv.org/abs/2501.01234v1" }];
+            if (field === "title") return [{ textContent: "Recovered title" }];
+            if (field === "summary") return [{ textContent: "Abstract" }];
+            if (field === "published")
+              return [{ textContent: "2025-01-02T00:00:00Z" }];
+            return [];
+          },
+        },
+      ],
+    }),
+  });
+  await assert.rejects(finder.arxiv("2501.01234"), /Temporary failure/);
+  const recovered = await finder.arxiv("2501.01234");
+  assert.equal(recovered.metadata.title, "Recovered title");
+  assert.equal(calls, 2);
 });
 
 test("OpenReview supports DOI-free BibTeX and excludes submissions, DBLP mirrors and anonymous records", async () => {

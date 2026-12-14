@@ -14,6 +14,7 @@ import {
   isPreprint,
   doiPath,
   conferencePoster,
+  cvprArticle,
   conferenceSiteHint,
   extraValue,
 } from "./identifiers";
@@ -163,6 +164,12 @@ function openReviewVenue(
   };
 }
 
+type ArxivRecord = {
+  candidate?: Candidate;
+  metadata?: Metadata;
+  publicationHint?: string;
+};
+
 export class PublicationFinder {
   private dblpUnavailable?: Error;
   private dblpSparqlUnavailable?: Error;
@@ -170,6 +177,7 @@ export class PublicationFinder {
   private conferenceLists = new Map<string, Document>();
   // The finder belongs to one batch; keep accepted records for subsequent retrieval.
   private openReviewRecords = new Map<string, Candidate[]>();
+  private arxivRecords = new Map<string, Promise<ArxivRecord>>();
   constructor(private net: Network) {}
 
   async googleScholar(item: Item): Promise<Candidate[]> {
@@ -234,11 +242,21 @@ export class PublicationFinder {
     }
   }
 
-  async arxiv(id: string): Promise<{
-    candidate?: Candidate;
-    metadata?: Metadata;
-    publicationHint?: string;
-  }> {
+  arxiv(id: string): Promise<ArxivRecord> {
+    const key = id.replace(/v\d+$/i, "").toLowerCase();
+    let pending = this.arxivRecords.get(key);
+    if (!pending) {
+      pending = this.fetchArxiv(id).catch((error) => {
+        if (this.arxivRecords.get(key) === pending)
+          this.arxivRecords.delete(key);
+        throw error;
+      });
+      this.arxivRecords.set(key, pending);
+    }
+    return pending;
+  }
+
+  private async fetchArxiv(id: string): Promise<ArxivRecord> {
     const text = await this.net.text(
       `https://export.arxiv.org/api/query?id_list=${encode(id.replace(/v\d+$/, ""))}`,
     );
@@ -904,7 +922,10 @@ LIMIT 10`;
   ): Promise<Candidate[]> {
     const site = conferenceSiteHint(publicationHint);
     if (!site) return [];
-    const base = `https://${site.host}/virtual/${site.year}/papers.html`;
+    const cvpr = site.conference === "CVPR";
+    const base = cvpr
+      ? `https://${site.host}/CVPR${site.year}?day=all`
+      : `https://${site.host}/virtual/${site.year}/papers.html`;
     let doc = this.conferenceLists.get(base);
     if (!doc) {
       const text = await this.net.text(base);
@@ -913,14 +934,20 @@ LIMIT 10`;
       this.conferenceLists.set(base, doc);
     }
     const candidates: Candidate[] = [];
-    for (const link of Array.from(doc.querySelectorAll("a[href]"))) {
+    const itemTitle = item.getField("title");
+    for (const link of Array.from(
+      doc.querySelectorAll(cvpr ? ".ptitle a[href]" : "a[href]"),
+    )) {
+      const title = link.textContent?.trim() || "";
+      if (titleScore(itemTitle, title) < 0.9) continue;
       const url = new URL(link.getAttribute("href") || "", base).href;
       const event = conferencePoster(url);
-      const title = link.textContent?.trim() || "";
       if (
-        event?.host === site.host &&
-        event.year === site.year &&
-        titleScore(item.getField("title"), title) >= 0.9
+        cvpr
+          ? url.startsWith(
+              `https://${site.host}/content/CVPR${site.year}/html/`,
+            ) && officialPublicationURL(url)
+          : event?.host === site.host && event.year === site.year
       )
         candidates.push({
           source: site.conference,
@@ -965,6 +992,7 @@ LIMIT 10`;
     item: Item,
     usePreprintLinks = true,
     resolvePublication?: (candidate: Candidate) => Promise<boolean>,
+    attachmentURLs: string[] = [],
   ): Promise<Lookup> {
     const warnings: string[] = [];
     let publicationHint = [
@@ -1047,10 +1075,16 @@ LIMIT 10`;
     const current: Candidate = {
       source: "URL",
       title: item.getField("title"),
-      url: ids.URL,
+      url: cvprArticle(ids.URL || "") || ids.URL,
     };
     if (await verify(current))
       return { candidates: [current], warnings, answered: 1 };
+    const pages = new Set(attachmentURLs.map(cvprArticle).filter(Boolean));
+    if (pages.size === 1) {
+      const attached = { ...current, url: [...pages][0] };
+      if (await verify(attached))
+        return { candidates: [attached], warnings, answered: 1 };
+    }
     const checkedConferences = new Set<string>();
     const tryConference = async () => {
       const site = conferenceSiteHint(publicationHint);
@@ -1065,7 +1099,13 @@ LIMIT 10`;
       }
       return accept(rankCandidates(item, candidates));
     };
-    const hinted = await tryConference();
+    // Prefer a linked DOI over a large CVPR list for a published record.
+    const hinted =
+      !usePreprintLinks &&
+      ids.arXiv &&
+      conferenceSiteHint(publicationHint)?.conference === "CVPR"
+        ? undefined
+        : await tryConference();
     if (hinted) return hinted;
     let linked: Candidate[] = [];
     try {
@@ -1122,6 +1162,19 @@ LIMIT 10`;
       });
       const accepted = await accept(rankCandidates(item, candidates));
       if (accepted) return accepted;
+    }
+    // A vision preprint may omit the conference entirely. Only use its
+    // revision year to locate a list, never as evidence of acceptance.
+    const year = item.getField("date").match(/\b20\d{2}\b/)?.[0];
+    if (
+      ids.arXiv &&
+      year &&
+      /\[cs\.CV\]/i.test(item.getField("extra")) &&
+      !conferenceSiteHint(publicationHint)
+    ) {
+      publicationHint = `CVPR ${year}`;
+      const vision = await tryConference();
+      if (vision) return vision;
     }
     // Structured indexes avoid Scholar's mandatory pacing and bot checks on common matches.
     // Merge fallback results before selecting so a new source cannot hide an existing conflict.

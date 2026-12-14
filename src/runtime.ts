@@ -5,12 +5,19 @@ import type {
   RetrievalSource,
   UpdateHost,
 } from "./model";
-import { identifiers, isPreprint, preprintDOI } from "./identifiers";
+import {
+  identifiers,
+  isPreprint,
+  preprintDOI,
+  doiURL,
+  webURL,
+  officialPublicationURL,
+} from "./identifiers";
 import { PublicationFinder, type Network } from "./providers";
 import { MetadataRetriever } from "./translate";
-import { applyPlan, buildPlan, fingerprint } from "./update";
+import { applyPlan, fingerprint } from "./update";
 import { Operation } from "./operation";
-import { PDFUpdater } from "./pdf";
+import { PDFUpdater, type PDFResult } from "./pdf";
 import { PDFVersionCache } from "./pdf-cache";
 import { SourcePolicy } from "./source-policy";
 import { checkAccess, classifyProblem, parseJSONResponse } from "./responses";
@@ -26,9 +33,10 @@ import { selectPublication } from "./selection";
 import { en, zh } from "./strings";
 import { addJournalAliases } from "./publication-short";
 import {
-  PublicationColumnView,
+  LibraryColumns,
   REPLACE_PUBLICATION_PREF,
-} from "./publication-column";
+  TITLE_MATH_PREF,
+} from "./library-columns";
 import {
   CONFERENCE_SETTINGS_PREF,
   parseConferenceSettings,
@@ -38,9 +46,23 @@ import {
   type PublicationStyle,
 } from "./conferences";
 
-export const DEFAULT_ACTION_PREF =
-  "extensions.zotero.metadata-linter.defaultAction";
-type Action = RetrievalSource | "fix" | "fill" | "pdf";
+const FIND_FULL_TEXT_PREF = "extensions.zotero.metadata-linter.findFullText";
+const BROWSER_PREF = "extensions.zotero.metadata-linter.openBlocked";
+
+function articlePage(ids: ReturnType<typeof identifiers>) {
+  return webURL(ids.DOI && !preprintDOI(ids.DOI) ? doiURL(ids.DOI) : ids.URL);
+}
+
+function canFindPDF(item: Item) {
+  return Zotero.Attachments?.canFindFileForItem(item) && supportsPDF(item);
+}
+
+function supportsPDF(item: Item) {
+  const ids = identifiers(item);
+  return isPreprint(item) ? Boolean(ids.arXiv) : Boolean(articlePage(ids));
+}
+
+type Action = RetrievalSource | "update" | "pdf";
 
 declare const Zotero: any;
 declare const MLRootURI: string;
@@ -56,7 +78,7 @@ export class Runtime {
   private preferencePane?: string;
   private publicationAbbreviationsTimer?: ReturnType<typeof setTimeout>;
   private publicationAbbreviationsReady = false;
-  private publicationView = new PublicationColumnView();
+  private columns = new LibraryColumns();
   private registeringPreferences = false;
   private settingsCache?: { raw?: string; value: ConferenceSettings };
   private operation?: Operation;
@@ -171,6 +193,7 @@ export class Runtime {
     headers?: Record<string, string>,
   ): Promise<any> {
     if (!operation.active()) throw new Error(this.s.cancelled);
+    let destination = url;
     const releaseSource = await this.sourcePolicy.acquire(url, operation);
     let release = () => {};
     try {
@@ -196,6 +219,7 @@ export class Runtime {
         }),
       );
       if (!operation.active()) throw new Error(this.s.cancelled);
+      destination = webURL(response.responseURL) || url;
       checkAccess(
         responseType === "text"
           ? response.responseText
@@ -206,7 +230,11 @@ export class Runtime {
         ? Zotero.HTTP.wrapDocument(response.response, response.responseURL)
         : response.responseText;
     } catch (error) {
-      this.sourcePolicy.failed(url, error);
+      // A publisher challenge after a redirect must not cool down all DOIs.
+      this.sourcePolicy.failed(
+        webURL((error as any)?.xmlhttp?.responseURL) || destination,
+        error,
+      );
       throw error;
     } finally {
       release();
@@ -243,66 +271,85 @@ export class Runtime {
     if (!popup) return;
     const separator = doc.createXULElement("menuseparator");
     separator.id = "metadata-linter-actions";
-    const entries = new Map<Action, any>();
-    const icons = { fill: "plus", fix: "edit", pdf: "refresh" };
-    for (const mode of ["fill", "fix", "pdf"] as const) {
-      const action = doc.createXULElement("menuitem");
-      action.id = `metadata-linter-${mode}`;
-      action.setAttribute("label", this.s[mode]);
-      action.setAttribute("tooltiptext", this.s[`${mode}Help`]);
-      action.setAttribute("class", "menuitem-iconic");
-      action.setAttribute(
-        "image",
-        `chrome://zotero/skin/16/universal/${icons[mode]}.svg`,
-      );
-      action.addEventListener(
-        "command",
-        () => {
-          void this.run(win, mode).catch((error) => Zotero.logError(error));
-        },
-        false,
-        true,
-      );
-      entries.set(mode, action);
-    }
+    const update = doc.createXULElement("menuitem");
+    update.id = "metadata-linter-update";
+    update.setAttribute("label", this.s.update);
+    update.setAttribute("tooltiptext", this.s.updateHelp);
+    update.setAttribute("class", "menuitem-iconic");
+    update.setAttribute(
+      "image",
+      "chrome://zotero/skin/16/universal/refresh.svg",
+    );
+    update.addEventListener(
+      "command",
+      () => {
+        void this.run(win, "update").catch((error) => Zotero.logError(error));
+      },
+      false,
+      true,
+    );
     popup.appendChild(separator);
-    const refreshDefault = () => {
-      const preferred = this.defaultAction();
-      for (const mode of [
-        preferred,
-        ...(["fill", "fix", "pdf"] as const).filter(
-          (mode) => mode !== preferred,
-        ),
-      ])
-        popup.insertBefore(entries.get(mode), separator);
-    };
-    refreshDefault();
+    popup.appendChild(update);
     const showing = (event: Event) => {
       if (event.target !== popup) return;
       const selected: Item[] = win.ZoteroPane.getSelectedItems().filter(
         (item: Item) =>
           item.isRegularItem() && item.isEditable() && !item.deleted,
       );
-      refreshDefault();
-      for (const [mode, action] of entries) {
-        action.hidden = false;
-        const queued = this.queued.get(mode);
-        action.disabled =
-          (this.busy && !this.operation?.active()) ||
-          !selected.some((item) => !queued?.has(item.id));
-      }
+      separator.hidden = update.hidden = !selected.length;
+      const queued = this.queued.get("update");
+      update.disabled =
+        (this.busy && !this.operation?.active()) ||
+        !selected.some((item) => !queued?.has(item.id));
     };
+    // Split mixed selections once. Native-only resolvers (e.g. PMCID)
+    // must not take the whole batch away from the plugin.
+    const find = popup.querySelector?.(".zotero-menuitem-find-file");
+    const findFullText = (event: Event) => {
+      if (
+        !this.alive ||
+        Zotero.Prefs.get(FIND_FULL_TEXT_PREF, true) === false ||
+        !win.ZoteroPane.canEdit()
+      )
+        return;
+      const selection: Item[] = win.ZoteroPane.getSelectedItems();
+      const items: Item[] = [];
+      const native: Item[] = [];
+      for (const item of selection) {
+        if (
+          !Zotero.Attachments.canFindFileForItem(item) ||
+          item.deleted ||
+          !item.isEditable() ||
+          !Zotero.Libraries.get(item.libraryID).filesEditable
+        )
+          continue;
+        if (supportsPDF(item)) items.push(item);
+        else native.push(item);
+      }
+      if (!items.length) return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      void this.run(win, "pdf", { items, batch: selection.length > 1 }).catch(
+        (error) => Zotero.logError(error),
+      );
+      if (native.length)
+        void Zotero.Attachments.addAvailableFiles(native).catch(
+          (error: unknown) => Zotero.logError(error),
+        );
+    };
+    find?.addEventListener("command", findFullText, true, true);
     popup.addEventListener("popupshowing", showing);
     this.windows.set(win, () => {
+      find?.removeEventListener("command", findFullText, true);
       popup.removeEventListener("popupshowing", showing);
-      for (const action of entries.values()) action.remove();
+      update.remove();
       separator.remove();
     });
-    this.publicationView.sync(win);
+    this.columns.sync(win);
   }
 
   remove(win: any): void {
-    this.publicationView.restore([win]);
+    this.columns.restore([win]);
     if (this.operationWindow === win) this.cancel();
     for (const [dialog, owner] of this.dialogOwners)
       if (owner === win) this.cleanup(() => dialog.close());
@@ -376,7 +423,7 @@ export class Runtime {
     this.alive = false;
     this.sourcePolicy.clear();
     this.cancelPublicationAbbreviations();
-    this.cleanup(() => this.publicationView.restore([...this.windows.keys()]));
+    this.cleanup(() => this.columns.restore([...this.windows.keys()]));
     this.cleanup(() => this.cancel());
     for (const win of [...this.windows.keys()])
       this.cleanup(() => this.remove(win));
@@ -393,19 +440,19 @@ export class Runtime {
 
   configurePublicationDisplay(): void {
     if (!this.alive) return;
-    for (const win of this.windows.keys()) this.publicationView.sync(win);
+    for (const win of this.windows.keys()) this.columns.sync(win);
     if (
-      this.publicationView.enabled() &&
+      this.columns.publicationEnabled() &&
       !this.publicationAbbreviationsReady &&
       this.publicationAbbreviationsTimer === undefined
     )
       this.publicationAbbreviationsTimer = setTimeout(() => {
         this.publicationAbbreviationsTimer = undefined;
-        if (!this.alive || !this.publicationView.enabled()) return;
+        if (!this.alive || !this.columns.publicationEnabled()) return;
         try {
           this.loadPublicationAbbreviations();
           this.publicationAbbreviationsReady = true;
-          this.publicationView.refresh();
+          this.columns.refresh();
         } catch (error) {
           Zotero.logError(error);
         }
@@ -439,11 +486,8 @@ export class Runtime {
   setReplacePublicationColumn(enabled: boolean): void {
     if (!this.alive) return;
     Zotero.Prefs.set(REPLACE_PUBLICATION_PREF, enabled, true);
-    if (enabled) this.configurePublicationDisplay();
-    else {
-      this.cancelPublicationAbbreviations();
-      this.publicationView.restore([...this.windows.keys()]);
-    }
+    if (!enabled) this.cancelPublicationAbbreviations();
+    this.configurePublicationDisplay();
   }
 
   registerPreferences(): void {
@@ -470,25 +514,27 @@ export class Runtime {
       });
   }
 
-  defaultAction(): "fill" | "fix" | "pdf" {
-    const value = Zotero.Prefs?.get(DEFAULT_ACTION_PREF, true);
-    return value === "fix" || value === "pdf" ? value : "fill";
-  }
-
   preferenceData(): any {
     return { strings: this.s, settings: this.conferenceSettings() };
   }
 
   initializePreferences(doc: any): void {
     const commands: Record<string, (event: any) => void> = {
-      "ml-default-action": (event) => {
-        const value = event.target.value;
-        if (!["fill", "fix", "pdf"].includes(value))
-          throw new Error("Invalid default action");
-        Zotero.Prefs.set(DEFAULT_ACTION_PREF, value, true);
-      },
+      "ml-find-full-text": (event) =>
+        Zotero.Prefs.set(
+          FIND_FULL_TEXT_PREF,
+          Boolean(event.target.checked),
+          true,
+        ),
+      "ml-open-blocked": (event) =>
+        Zotero.Prefs.set(BROWSER_PREF, Boolean(event.target.checked), true),
       "ml-publication-style": (event) =>
         this.setPublicationStyle(event.target.value),
+      "ml-title-math": (event) => {
+        if (!this.alive) return;
+        Zotero.Prefs.set(TITLE_MATH_PREF, Boolean(event.target.checked), true);
+        this.configurePublicationDisplay();
+      },
       "ml-replace-publication": (event) =>
         this.setReplacePublicationColumn(Boolean(event.target.checked)),
     };
@@ -500,10 +546,9 @@ export class Runtime {
   refreshPreferences(doc: any): void {
     if (!this.alive) return;
     for (const [id, text] of Object.entries({
-      "ml-default-label": this.s.defaultAction,
-      "ml-default-fill": this.s.fill,
-      "ml-default-fix": this.s.fix,
-      "ml-default-pdf": this.s.pdf,
+      "ml-find-full-text": this.s.findFullText,
+      "ml-open-blocked": this.s.openBlocked,
+      "ml-title-math": this.s.titleMath,
       "ml-replace-publication": this.s.replacePublication,
       "ml-publication-label": this.s.publicationStyle,
       "ml-retrieved-names": this.s.retrievedNames,
@@ -520,9 +565,13 @@ export class Runtime {
     doc
       .getElementById("ml-replace-publication")
       .setAttribute("tooltiptext", this.s.replacePublicationHelp);
+    doc.getElementById("ml-title-math").checked = this.columns.mathEnabled();
     doc.getElementById("ml-replace-publication").checked =
-      this.publicationView.enabled();
-    doc.getElementById("ml-default-action").value = this.defaultAction();
+      this.columns.publicationEnabled();
+    doc.getElementById("ml-find-full-text").checked =
+      Zotero.Prefs.get(FIND_FULL_TEXT_PREF, true) !== false;
+    doc.getElementById("ml-open-blocked").checked =
+      Zotero.Prefs.get(BROWSER_PREF, true) === true;
     doc.getElementById("ml-publication-style").value =
       this.conferenceSettings().publicationStyle;
   }
@@ -575,7 +624,7 @@ export class Runtime {
       throw new Error(this.s.unsupported);
   }
 
-  private enqueue(items: Item[], source: Action): void {
+  private enqueue(items: Item[], source: Action, missingOnly: boolean): void {
     const state = this.progressState;
     let queued = this.queued.get(source);
     if (!queued) {
@@ -588,45 +637,146 @@ export class Runtime {
       const row = {
         itemID: item.id,
         action:
-          source === "fill" || source === "fix" || source === "pdf"
-            ? this.s[source]
-            : source,
+          source === "update"
+            ? this.s.update
+            : source === "pdf"
+              ? this.s.fullText
+              : source,
         title: item.getField("title"),
         status: this.s.waiting,
         detail: "",
       };
       state.rows.push(row);
-      state.tasks.push({ item, source, row });
+      state.tasks.push({ item, source, row, missingOnly });
     }
     state.total = state.rows.length;
     if (!this.progressWindow?.closed)
       this.cleanup(() => this.progressWindow?.renderProgress?.());
   }
 
-  private updatePDF(item: Item, operation: Operation, cache?: PDFVersionCache) {
+  private async findPublication(
+    item: Item,
+    finder: PublicationFinder,
+    retriever: MetadataRetriever,
+    operation: Operation,
+    active: () => boolean,
+  ) {
+    const preprint = isPreprint(item);
+    const ids = identifiers(item);
+    const warnings: string[] = [];
+    const resolve = async (candidate: Candidate) => {
+      const record = await operation.wait(
+        retriever.candidate(candidate, active),
+      );
+      this.validatePublication(item, candidate, record);
+      return record;
+    };
+    if (ids.DOI && !preprintDOI(ids.DOI)) {
+      const metadata = await resolve({
+        source: "DOI",
+        title: item.getField("title"),
+        doi: ids.DOI,
+        linked: true,
+      });
+      return { metadata, warnings };
+    }
+    if (ids.PMID) {
+      try {
+        const metadata = await operation.wait(retriever.retrieve(item, "PMID"));
+        this.validatePublication(
+          item,
+          { source: "PMID", title: item.getField("title") },
+          metadata,
+        );
+        return { metadata, warnings };
+      } catch (error) {
+        if (!active()) throw error;
+        warnings.push(`PMID: ${String(error)}`);
+      }
+    }
+    const attachmentURLs = (item.getAttachments?.() || []).flatMap((id) => {
+      const attachment = Zotero.Items.get(id);
+      return attachment?.attachmentContentType === "application/pdf" &&
+        !attachment.deleted
+        ? [attachment.getField("url")]
+        : [];
+    });
+    let verified: Metadata | undefined;
+    const lookup = await operation.wait(
+      finder.find(
+        item,
+        preprint,
+        async (candidate) => {
+          const record = await operation.wait(
+            retriever.candidate(candidate, active),
+          );
+          if (!hasPublicationEvidence(candidate, record)) return false;
+          this.validatePublication(item, candidate, record);
+          verified = record;
+          return true;
+        },
+        attachmentURLs,
+      ),
+    );
+    warnings.push(...lookup.warnings);
+    if (!lookup.candidates.length) {
+      warnings.unshift(
+        lookup.warnings.length
+          ? this.s.partial
+          : preprint
+            ? this.s.noPublished
+            : this.s.noDOI,
+      );
+      return { warnings };
+    }
+    const candidate = selectPublication(item, lookup.candidates);
+    if (!candidate) return { warnings, ambiguous: true };
+    const metadata = verified ?? (await resolve(candidate));
+    return { metadata, warnings };
+  }
+
+  private updatePDF(
+    item: Item,
+    operation: Operation,
+    cache: PDFVersionCache,
+    finder: PublicationFinder,
+    publication?: () => Promise<Metadata | undefined>,
+  ) {
+    const arxiv = async (id: string) => {
+      const source =
+        typeof finder.arxiv === "function"
+          ? finder
+          : new PublicationFinder(this.network(operation));
+      return (await source.arxiv(id)).metadata;
+    };
     return new PDFUpdater(
       Zotero,
       (url) => this.request(url, operation, "document"),
       cache,
-      async (id) =>
-        (await new PublicationFinder(this.network(operation)).arxiv(id))
-          .metadata,
+      arxiv,
       this.sourcePolicy,
-    ).update(item, operation);
+    ).update(item, operation, publication);
   }
 
-  async run(win: any, source: Action): Promise<void> {
+  async run(
+    win: any,
+    source: Action,
+    fullText?: { items: Item[]; batch: boolean },
+  ): Promise<void> {
     if (!this.alive) return;
-    const selected: Item[] = win.ZoteroPane.getSelectedItems().filter(
-      (item: Item) =>
-        item.isRegularItem() && item.isEditable() && !item.deleted,
-    );
+    const missingOnly = Boolean(fullText);
+    const selected: Item[] =
+      fullText?.items ??
+      win.ZoteroPane.getSelectedItems().filter(
+        (item: Item) =>
+          item.isRegularItem() && item.isEditable() && !item.deleted,
+      );
     if (!selected.length) {
       Zotero.alert(win, this.s.name, this.s.empty);
       return;
     }
     if (this.busy) {
-      if (this.operation?.active()) this.enqueue(selected, source);
+      if (this.operation?.active()) this.enqueue(selected, source, missingOnly);
       this.progressWindow?.focus?.();
       return;
     }
@@ -679,12 +829,22 @@ export class Runtime {
     this.progressState = state;
     this.progressResult = progress.result;
     state.cancel = () => this.cancel();
+    state.openArticle = (row: any) => {
+      const url = webURL(row.articleURL);
+      if (!url || !this.alive || win.closed || progress.window.closed) return;
+      try {
+        Zotero.launchURL(url);
+      } catch (error) {
+        Zotero.logError(error);
+        Zotero.alert(win, this.s.name, this.s.browserFailed);
+      }
+    };
     state.selectItem = (itemID: number) => {
       if (win.closed) return;
       win.focus?.();
       win.ZoteroPane.selectItem(itemID);
     };
-    this.enqueue(selected, source);
+    this.enqueue(selected, source, missingOnly);
     // Closing the progress window is cancellation while work is running.
     if (!reuse) {
       void progress.result.then(() => {
@@ -697,10 +857,12 @@ export class Runtime {
     }
     this.progressWindow.focus?.();
     const pdfCache = new PDFVersionCache(Zotero);
+    const checkedPDFs = new Map<number, PDFResult>();
     try {
       let next = 0;
       while (next < state.tasks.length && host.active()) {
-        const { item, source, row } = state.tasks[next++] as {
+        const { item, source, row, missingOnly } = state.tasks[next++] as {
+          missingOnly: boolean;
           item: Item;
           source: Action;
           row: any;
@@ -708,101 +870,107 @@ export class Runtime {
         row.status = this.s.working;
         row.pdfStatus = "";
         let metadataConfirmed = false;
+        let metadataStatus = "";
+        let articleURL: string | undefined;
+        const offerBrowser = (blocked: boolean) => {
+          if (!host.active() || !articleURL) return;
+          row.articleURL = articleURL;
+          if (
+            blocked &&
+            !fullText?.batch &&
+            state.tasks.length === 1 &&
+            Zotero.Prefs?.get(BROWSER_PREF, true) === true &&
+            (articleURL.startsWith("https://doi.org/") ||
+              (articleURL.startsWith("https://") &&
+                officialPublicationURL(articleURL)))
+          )
+            state.openArticle(row);
+        };
         if (!progress.window.closed)
           this.cleanup(() => progress.window.renderProgress?.());
         try {
-          if (source === "pdf") {
-            const pdf = await this.updatePDF(item, operation, pdfCache);
+          if (missingOnly && !canFindPDF(item)) {
+            row.status = this.s.skipped;
+            continue;
+          }
+          const automatic = source === "update";
+          const baseline = fingerprint(item);
+          const preprint = isPreprint(item);
+          const ids = identifiers(item);
+          const missingDOI = !ids.DOI || preprintDOI(ids.DOI);
+          const discover = async () => {
+            const result = await this.findPublication(
+              item,
+              finder,
+              retriever,
+              operation,
+              host.active,
+            );
             if (!host.active()) throw new Error(this.s.cancelled);
-            row.status = pdf === "added" ? this.s.updated : this.s.noChanges;
+            if (fingerprint(item) !== baseline)
+              throw new Error(this.s.itemChanged);
+            row.detail = result.warnings.join("\n");
+            return result;
+          };
+          const updateFile = async () => {
+            articleURL = articlePage(identifiers(item));
+            const pdf =
+              checkedPDFs.get(item.id) ??
+              (await this.updatePDF(
+                item,
+                operation,
+                pdfCache,
+                finder,
+                source === "pdf" && preprint && ids.arXiv
+                  ? async () => {
+                      const result = await discover();
+                      if (result.ambiguous) throw new Error(this.s.ambiguous);
+                      if (result.metadata) {
+                        const record = result.metadata;
+                        articleURL =
+                          articlePage(
+                            identifiers({
+                              getField: (field) => String(record[field] || ""),
+                            }),
+                          ) || articleURL;
+                      }
+                      return result.metadata;
+                    }
+                  : undefined,
+              ));
+            if (!host.active()) throw new Error(this.s.cancelled);
+            if (pdf === "unavailable") offerBrowser(false);
+            if (pdf === "added" || pdf === "unchanged")
+              checkedPDFs.set(item.id, pdf);
             row.pdfStatus =
               pdf === "added"
                 ? this.s.pdfUpdated
                 : pdf === "unavailable"
                   ? this.s.pdfUnavailable
-                  : "";
+                  : pdf === "annotated"
+                    ? this.s.pdfAnnotated
+                    : "";
+            return pdf;
+          };
+          if (source === "pdf") {
+            row.status =
+              (await updateFile()) === "added"
+                ? this.s.updated
+                : this.s.noChanges;
             continue;
           }
-          const automatic = source === "fix" || source === "fill";
-          const baseline = fingerprint(item);
-          const preprint = isPreprint(item);
-          const ids = identifiers(item);
-          const itemDOI = ids.DOI;
-          const missingDOI = !itemDOI || preprintDOI(itemDOI);
           let metadata: Metadata | undefined;
           let publication = false;
-          if (automatic && missingDOI && ids.PMID) {
-            try {
-              const resolved = await operation.wait(
-                retriever.retrieve(item, "PMID"),
-              );
-              this.validatePublication(
-                item,
-                { source: "PMID", title: item.getField("title") },
-                resolved,
-              );
-              metadataConfirmed = true;
-              metadata = resolved;
-              publication = preprint;
-            } catch (error) {
-              if (!host.active()) throw error;
-              row.detail = `PMID: ${String(error)}`;
+          if (automatic && (preprint || missingDOI)) {
+            const result = await discover();
+            if (result.ambiguous) {
+              row.status = this.s.skipped;
+              row.detail = this.s.ambiguous;
+              continue;
             }
-          }
-          if (automatic && !metadata && (preprint || missingDOI)) {
-            // A formal DOI is the shortest path; only missing or preprint DOIs
-            // need title discovery.
-            const lookup = !missingDOI
-              ? {
-                  candidates: [
-                    {
-                      source: "DOI",
-                      title: item.getField("title"),
-                      doi: itemDOI,
-                      linked: true,
-                    },
-                  ],
-                  warnings: [],
-                  answered: 1,
-                }
-              : await operation.wait(
-                  finder.find(item, preprint, async (candidate) => {
-                    const resolved = await operation.wait(
-                      retriever.candidate(candidate, host.active),
-                    );
-                    if (!hasPublicationEvidence(candidate, resolved))
-                      return false;
-                    this.validatePublication(item, candidate, resolved);
-                    metadataConfirmed = true;
-                    metadata = resolved;
-                    return true;
-                  }),
-                );
-            if (!host.active()) break;
-            row.detail = [row.detail, ...lookup.warnings]
-              .filter(Boolean)
-              .join("\n");
-            if (!lookup.candidates.length) {
-              const status = lookup.warnings.length
-                ? this.s.partial
-                : preprint
-                  ? this.s.noPublished
-                  : this.s.noDOI;
-              row.detail = [status, row.detail].filter(Boolean).join("\n");
-            } else {
-              const candidate = selectPublication(item, lookup.candidates);
-              if (!candidate) {
-                row.status = this.s.skipped;
-                row.detail = this.s.ambiguous;
-                continue;
-              }
-              metadata ??= await operation.wait(
-                retriever.candidate(candidate, host.active),
-              );
-              this.validatePublication(item, candidate, metadata);
-              metadataConfirmed = true;
-              publication = preprint;
-            }
+            metadata = result.metadata;
+            metadataConfirmed = Boolean(metadata);
+            publication = preprint && metadataConfirmed;
           }
           if (!metadata) {
             if (automatic) {
@@ -879,30 +1047,43 @@ export class Runtime {
             settings.publicationStyle ?? "original",
           );
           metadata = conference.metadata;
-          const plan =
-            source === "fill"
-              ? buildPlan(item, metadata, "blank", host)
-              : buildRepairPlan(
-                  item,
-                  metadata,
-                  host,
-                  conference.overrides,
-                  publication,
-                  settings.publicationStyle !== "original",
-                  conference.venuePolicy,
-                  metadataConfirmed,
-                );
-          await applyPlan(item, plan, host, source !== "fill" && publication);
-          row.status = plan.changes.length ? this.s.updated : this.s.noChanges;
+          const plan = buildRepairPlan(
+            item,
+            metadata,
+            host,
+            conference.overrides,
+            publication,
+            settings.publicationStyle !== "original",
+            conference.venuePolicy,
+            metadataConfirmed,
+          );
+          await applyPlan(item, plan, host, publication);
+          metadataStatus = plan.changes.length
+            ? this.s.updated
+            : this.s.noChanges;
+          if (
+            automatic &&
+            (ids.arXiv || (metadataConfirmed && canFindPDF(item))) &&
+            host.active() &&
+            !this.queued.get("pdf")?.has(item.id) &&
+            !checkedPDFs.has(item.id)
+          ) {
+            await updateFile();
+          }
+          row.status = metadataStatus;
         } catch (error) {
-          row.status = host.active() ? this.s.failed : this.s.cancelled;
-          if (source === "pdf")
+          // PDF failures cannot undo a committed metadata update.
+          row.status =
+            metadataStatus ||
+            (host.active() ? this.s.failed : this.s.cancelled);
+          if (source === "pdf" || metadataStatus) {
+            const problem = classifyProblem(String(error), this.s);
             row.pdfStatus = host.active()
-              ? this.s.pdfUnavailableReason.replace(
-                  "{reason}",
-                  classifyProblem(String(error), this.s).message,
-                )
+              ? this.s.pdfUnavailableReason.replace("{reason}", problem.message)
               : this.s.pdfCancelled;
+            if (problem.incomplete)
+              offerBrowser(problem.message === this.s.sourceBlocked);
+          }
           row.detail += `\n${String(error)}`;
           if (host.active()) Zotero.logError(error);
         } finally {

@@ -163,6 +163,47 @@ const secondaryTopic = (topic: string, sig: Signature) =>
     .filter((word) => !sig.acronyms.has(word))
     .join(" ");
 
+// Normalized aliases are stable for a rule list. Index each alias by its
+// rarest word so a venue only scans rules that can possibly contain a match.
+const ruleIndexes = new WeakMap<
+  ConferenceRule[],
+  Map<string, ConferenceRule[]>
+>();
+function candidatesFor(
+  rules: ConferenceRule[],
+  venues: Alias[],
+): ConferenceRule[] {
+  let index = ruleIndexes.get(rules);
+  if (!index) {
+    const entries: { rule: ConferenceRule; tokens: string[] }[] = [];
+    const counts = new Map<string, number>();
+    for (const rule of rules)
+      for (const alias of signature(rule).aliases) {
+        const tokens = alias.phrase.split(" ").filter(Boolean);
+        if (!tokens.length) continue;
+        entries.push({ rule, tokens });
+        for (const token of tokens)
+          counts.set(token, (counts.get(token) || 0) + 1);
+      }
+    const lists = new Map<string, Set<ConferenceRule>>();
+    for (const { rule, tokens } of entries) {
+      let key = tokens[0];
+      for (const token of tokens)
+        if ((counts.get(token) || 0) < (counts.get(key) || 0)) key = token;
+      let list = lists.get(key);
+      if (!list) lists.set(key, (list = new Set()));
+      list.add(rule);
+    }
+    index = new Map([...lists].map(([token, list]) => [token, [...list]]));
+    ruleIndexes.set(rules, index);
+  }
+  const candidates = new Set<ConferenceRule>();
+  for (const venue of venues)
+    for (const token of new Set(venue.phrase.split(" ")))
+      for (const rule of index.get(token) || []) candidates.add(rule);
+  return [...candidates];
+}
+
 // Stronger strategies run first. Acronyms remain the last resort and ties never pick a catalog row arbitrarily.
 const MATCHERS = [
   {
@@ -255,7 +296,8 @@ function findConference(
       ? matches[0]
       : undefined;
   };
-  const eligible = rules.filter((rule) => {
+  const candidates = candidatesFor(rules, venues);
+  const eligible = candidates.filter((rule) => {
     if (!rule.enabled) return false;
     const sig = signature(rule);
     return (

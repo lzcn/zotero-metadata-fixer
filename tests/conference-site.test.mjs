@@ -121,7 +121,13 @@ test("conference hints recognize names and NIPS while rejecting unsupported or y
     ["International Conference on Learning Representations 2026", "ICLR"],
   ])
     assert.equal(conferenceSiteHint(name).conference, expected);
-  for (const name of ["ICLR", "CVPR 2026", "2026", "ICML 26"])
+  for (const name of [
+    "ICLR",
+    "CVPR 2026 Workshops",
+    "CVPRW 2026",
+    "2026",
+    "ICML 26",
+  ])
     assert.equal(conferenceSiteHint(name), undefined);
 });
 
@@ -281,4 +287,51 @@ test("NeurIPS metadata rejects missing, conflicting and ambiguous official recor
       /Unverified/,
     );
   }
+});
+
+test("CVPR list and attachment links stay within one main conference year", async () => {
+  const item = new FakeItem();
+  const page =
+    "https://openaccess.thecvf.com/content/CVPR2026/html/Yuan_Seeing_Through_the_Noise_Improving_Infrared_Small_Target_Detection_and_CVPR_2026_paper.html";
+  const pdf = page.replace("/html/", "/papers/").replace(".html", ".pdf");
+  Object.assign(item.data, {
+    title:
+      "Seeing Through the Noise: Improving Infrared Small Target Detection and Segmentation from Noise Suppression Perspective",
+    extra: "Conference: CVPR 2026",
+    creators: [
+      { firstName: "Maoxun", lastName: "Yuan", creatorType: "author" },
+    ],
+  });
+  const requests = [];
+  const finder = new PublicationFinder({
+    text: async (url) => {
+      requests.push(url);
+      return "list";
+    },
+    html: () => ({
+      querySelectorAll: () =>
+        [
+          page,
+          page.replace("CVPR2026", "CVPR2026W"),
+          page.replace("CVPR2026", "CVPR2025"),
+          page.replace("thecvf.com", "thecvf.com.invalid"),
+        ].map((url) => link(url, item.data.title)),
+    }),
+  });
+  const verify = async (candidate) => candidate.url === page;
+  const direct = await finder.find(item, true, verify, [pdf + "#page=1"]);
+  assert.equal(direct.candidates[0].url, page);
+  assert.deepEqual(requests, []);
+  const listed = await finder.find(item, true, verify, [
+    pdf.replace("Yuan_", "Other_"),
+    pdf,
+  ]);
+  assert.deepEqual(requests, [
+    "https://openaccess.thecvf.com/CVPR2026?day=all",
+  ]);
+  assert.deepEqual(
+    listed.candidates.map((c) => c.url),
+    [page],
+  );
+  assert.equal(listed.candidates[0].venue, "CVPR 2026");
 });

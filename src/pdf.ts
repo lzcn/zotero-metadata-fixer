@@ -1,6 +1,14 @@
 import type { Item, Metadata } from "./model";
 import { resolveArxivPDF } from "./arxiv-pdf";
-import { canonicalDOI, identifiers, isPreprint } from "./identifiers";
+import {
+  canonicalDOI,
+  identifiers,
+  isPreprint,
+  preprintDOI,
+  doiURL,
+  arxivID,
+  webURL,
+} from "./identifiers";
 import { articleEvidence } from "./metadata";
 import { matchesAuthors, titleScore } from "./matching";
 import { fingerprint } from "./update";
@@ -13,7 +21,12 @@ import {
   unchangedPDF,
 } from "./pdf-cache";
 
-export type PDFResult = "added" | "unchanged" | "unavailable" | "skipped";
+export type PDFResult =
+  | "added"
+  | "unchanged"
+  | "unavailable"
+  | "skipped"
+  | "annotated";
 
 // Stage downloads separately; only the short import transaction may change the library.
 export class PDFUpdater {
@@ -25,22 +38,29 @@ export class PDFUpdater {
     private policy?: SourcePolicy,
   ) {}
 
-  async update(item: Item, operation: Operation): Promise<PDFResult> {
+  async update(
+    item: Item,
+    operation: Operation,
+    publication?: () => Promise<Metadata | undefined>,
+  ): Promise<PDFResult> {
     const z = this.zotero;
-    const ids = identifiers(item);
-    const preprint = isPreprint(item);
-    if (preprint ? !ids.arXiv || !this.arxiv : !ids.DOI && !ids.URL)
+    const stored = identifiers(item);
+    const manuscript = isPreprint(item);
+    if (manuscript ? !stored.arXiv || !this.arxiv : !stored.DOI && !stored.URL)
       return "skipped";
     if (!z.Libraries.get(item.libraryID).filesEditable) return "skipped";
-    const attachments = () => z.Items.get((item as any).getAttachments());
+    const attachments = () => z.Items.get(item.getAttachments());
     const originalAttachments = attachments();
+    const missing = !originalAttachments.some(
+      (file: any) => file.attachmentContentType === "application/pdf",
+    );
     const hasAnnotations = () =>
       [...new Set<any>([...originalAttachments, ...attachments()])].some(
         (attachment) =>
           attachment.attachmentContentType === "application/pdf" &&
           attachment.getAnnotations?.(true).length,
       );
-    if (hasAnnotations()) return "skipped";
+    if (hasAnnotations()) return "annotated";
     const baseline = fingerprint(item);
     const check = () => {
       if (!operation.active()) throw new Error("Operation cancelled");
@@ -57,22 +77,18 @@ export class PDFUpdater {
     check();
     const cacheKey = `${item.libraryID}/${item.key}`;
     const previous = this.cache.get(cacheKey);
-    const arxiv = preprint
-      ? await resolveArxivPDF(z, item, operation, this.arxiv!, check, previous)
-      : undefined;
-    if (typeof arxiv === "string") return arxiv;
-    const source =
-      arxiv?.source ||
-      (ids.DOI ? `doi:${canonicalDOI(ids.DOI)}` : `url:${ids.URL}`);
+    const primary = await item.getBestAttachment();
+    check();
     const tracked =
       previous &&
-      attachments().find((entry: any) => entry.key === previous.attachmentKey);
-    const primary = await (item as any).getBestAttachment();
-    const oldPDFs: { item: any; baseline: string; hash: string | null }[] = [];
+      originalAttachments.find(
+        (entry: any) => entry.key === previous.attachmentKey,
+      );
+    const oldPDFs: { item: any; baseline: string; hash: string }[] = [];
+    // Snapshot only potential replacements. Supplementary files need no scan.
     for (const old of new Set<any>([primary, tracked])) {
       if (
         !old ||
-        (arxiv && !arxiv.attachments.has(old.key)) ||
         old.attachmentContentType !== "application/pdf" ||
         old.deleted ||
         /\b(?:supplement(?:ary|al|s)?|supporting information|appendi(?:x|ces))\b|补充|附录/i.test(
@@ -80,18 +96,46 @@ export class PDFUpdater {
         )
       )
         continue;
+      const baseline = fingerprint(old);
       const hash = await old.attachmentHash;
-      if (arxiv && arxiv.attachments.get(old.key) !== hash) continue;
-      oldPDFs.push({
-        item: old,
-        baseline: fingerprint(old),
-        hash,
-      });
+      check();
+      if (hash) oldPDFs.push({ item: old, baseline, hash });
     }
+    // Resolve the preferred version only after checking for annotations.
+    const formal = manuscript && publication ? await publication() : undefined;
     check();
+    const ids = formal
+      ? identifiers({ getField: (field) => String(formal[field] || "") })
+      : stored;
+    if (formal && !ids.DOI && !ids.URL) return "unavailable";
+    const preprint = manuscript && !formal;
+    if (
+      preprint &&
+      attachments().some(
+        (pdf: any) =>
+          pdf.attachmentContentType === "application/pdf" &&
+          ((previous &&
+            pdf.key === previous.attachmentKey &&
+            !previous.source.startsWith("arxiv:")) ||
+            (primary &&
+              primary.id === pdf.id &&
+              /^https?:/i.test(pdf.getField("url")) &&
+              !arxivID(pdf.getField("url")))),
+      )
+    )
+      return "skipped";
+    const arxiv = preprint
+      ? await resolveArxivPDF(z, item, operation, this.arxiv!, check, previous)
+      : undefined;
+    if (typeof arxiv === "string") return arxiv;
+    if (!arxiv && ids.DOI && preprintDOI(ids.DOI)) return "skipped";
+    const source =
+      arxiv?.source ||
+      (ids.DOI ? `doi:${canonicalDOI(ids.DOI)}` : `url:${ids.URL}`);
     const retire = async (current: any, hash: string) => {
       for (const snapshot of oldPDFs) {
         const old = snapshot.item;
+        if (arxiv && arxiv.attachments.get(old.key) !== snapshot.hash) continue;
         if (old.id === current.id || snapshot.hash === hash) continue;
         const currentHash = await old.attachmentHash;
         check();
@@ -130,31 +174,77 @@ export class PDFUpdater {
       }
     };
     const errors: string[] = [];
-    // Like arXiv Workflow, resolve published DOIs through the publisher only.
-    // A retained manuscript URL must not supply an older PDF if that fails.
+    // A retained manuscript URL must not supply an older PDF for a published DOI.
     const pages = arxiv
       ? [arxiv.page]
-      : z.Attachments.getFileResolvers(item, ids.DOI ? ["doi"] : ["url"])
-          .map((resolver: { pageURL: string }) => resolver.pageURL)
-          .filter(
-            (url: string) =>
-              !isPreprint({
-                itemType: "document",
-                isRegularItem: () => true,
-                getField: (field) => (field === "url" ? url : ""),
-              }),
-          );
-    for (const page of new Set<string>(pages)) {
+      : (formal
+          ? [ids.DOI ? doiURL(ids.DOI) : ids.URL!]
+          : z.Attachments.getFileResolvers(
+              item,
+              ids.DOI ? ["doi"] : ["url"],
+            ).map((resolver: { pageURL: string }) => resolver.pageURL)
+        ).filter(
+          (url: string) =>
+            !isPreprint({
+              itemType: "document",
+              isRegularItem: () => true,
+              getField: (field) => (field === "url" ? url : ""),
+            }),
+        );
+    // Zotero's DOI resolver only reads the DOI field and Extra.
+    if (!pages.length && ids.DOI && !arxiv) pages.push(doiURL(ids.DOI));
+    // Ask Zotero for DOI-linked open copies only after publisher resolution
+    // fails. A repository copy must never replace a user's existing PDF.
+    const arxivURL = arxiv?.url;
+    async function* sources() {
+      for (const page of new Set<string>(pages))
+        yield { page, direct: arxivURL };
+      if (!missing || arxiv || !ids.DOI) return;
+      check();
+      let copies: { url?: string; pageURL?: string; version?: string }[];
+      try {
+        copies = await operation.wait(
+          z.Utilities.Internal.getOpenAccessPDFURLs(ids.DOI, { timeout: 5000 }),
+        );
+        if (!Array.isArray(copies))
+          throw new Error("Invalid open access response");
+      } catch (error) {
+        check();
+        errors.push(`Open access: ${String(error)}`);
+        return;
+      }
+      check();
+      const seen = new Set<string>(pages);
+      const preferred = copies.filter(
+        (copy) => copy?.version === "publishedVersion",
+      );
+      const accepted = copies.filter(
+        (copy) => copy?.version === "acceptedVersion",
+      );
+      for (const copy of [...preferred, ...accepted]) {
+        const direct = webURL(copy.url);
+        const page = webURL(copy.pageURL) || direct;
+        if (!page || seen.has(direct || page) || arxivID(direct || page))
+          continue;
+        seen.add(direct || page);
+        yield { page, direct };
+      }
+    }
+    const downloads = new Set<string>();
+    for await (const { page, direct } of sources()) {
       let temporary: any;
+      let resolving = true;
       try {
         let url: string;
         let referer = page;
-        if (arxiv) {
-          url = arxiv.url;
+        check();
+        if (direct) {
+          url = direct;
         } else {
           const doc = await operation.wait(this.document(page));
           check();
           const evidence = articleEvidence(doc, doc.location?.href || page);
+          if (!evidence.doi && !evidence.title) continue;
           const sameDOI = Boolean(
             evidence.doi &&
               ids.DOI &&
@@ -169,11 +259,17 @@ export class PDFUpdater {
               ids.DOI &&
               canonicalDOI(evidence.doi) !== canonicalDOI(ids.DOI)) ||
             (evidence.title &&
-              titleScore(item.getField("title"), evidence.title) < 0.9) ||
+              titleScore(
+                formal?.title || item.getField("title"),
+                evidence.title,
+              ) < 0.9) ||
             (!sameDOI &&
               (!evidence.title || !matchesAuthors(item.getCreators(), authors)))
-          )
+          ) {
+            // Conflicting article evidence must stop lookup before trusting the DOI.
+            resolving = false;
             throw new Error("No matching article identity for PDF");
+          }
           const links = [
             ...new Set(
               Array.from(
@@ -199,6 +295,8 @@ export class PDFUpdater {
           url = new URL(resolved.url, referer).href;
           if (!/^https?:\/\//i.test(url)) throw new Error("Invalid PDF URL");
         }
+        if (downloads.has(url)) continue;
+        downloads.add(url);
         const cached =
           previous &&
           previous.source === source &&
@@ -294,12 +392,14 @@ export class PDFUpdater {
               return "unchanged";
           }
         }
+        resolving = false;
         temporary = await z.Attachments.createTemporaryStorageDirectory();
         check();
         const file = temporary.clone();
         file.append("document.pdf");
         let release = () => {};
         let response: any;
+        resolving = true;
         const releaseSource = await this.policy?.acquire(url, operation);
         try {
           // Await the actual download so cleanup cannot race a late temporary write.
@@ -327,12 +427,18 @@ export class PDFUpdater {
           if (cached && (await reuse(cached))) return "unchanged";
           throw new Error("Local PDF changed during version check");
         }
-        if ((await z.MIME.getMIMETypeFromFile(file)) !== "application/pdf")
-          throw new Error("Downloaded file is not a PDF");
+        const mime = await z.MIME.getMIMETypeFromFile(file);
+        if (mime !== "application/pdf")
+          throw new Error(
+            mime === "text/html"
+              ? "Downloaded file is not a PDF (HTML)"
+              : "Downloaded file is not a PDF",
+          );
+        resolving = false;
         const hash = await z.Utilities.Internal.md5Async(file.path);
         check();
         // Re-read attachments after download to include files added concurrently.
-        for (const attachment of z.Items.get((item as any).getAttachments())) {
+        for (const attachment of z.Items.get(item.getAttachments())) {
           if (attachment.attachmentContentType !== "application/pdf") continue;
           if ((await attachment.attachmentHash) === hash) {
             check();
@@ -350,6 +456,13 @@ export class PDFUpdater {
           }
         }
         check();
+        if (
+          missing &&
+          attachments().some(
+            (file: any) => file.attachmentContentType === "application/pdf",
+          )
+        )
+          return "skipped";
         let storage: any;
         const attachment = new z.Item("attachment");
         try {
@@ -403,7 +516,12 @@ export class PDFUpdater {
         return "added";
       } catch (error) {
         check();
-        errors.push(`${page}: ${String(error)}`);
+        if (!resolving) throw error;
+        const status =
+          (error as any)?.status || (error as any)?.xmlhttp?.status;
+        errors.push(
+          `${page}: ${status ? "HTTP " + status + " " : ""}${String(error)}`,
+        );
       } finally {
         if (temporary?.exists()) temporary.remove(true);
       }

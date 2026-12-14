@@ -98,9 +98,9 @@ function fixFixture(item = new FakeItem()) {
   return { ...fixture, calls, item };
 }
 
-test("Fix checks preprint status and uses published metadata and updates in place without prompting", async () => {
+test("Update Metadata checks preprint status and uses published metadata and updates in place without prompting", async () => {
   const { runtime, win, state, calls, item } = fixFixture();
-  await runtime.run(win, "fix");
+  await runtime.run(win, "update");
   assert.deepEqual(calls, ["find", "published metadata"]);
   assert.equal(item.id, 42);
   assert.equal(item.itemType, "journalArticle");
@@ -108,31 +108,31 @@ test("Fix checks preprint status and uses published metadata and updates in plac
   assert.match(item.data.extra, /Preprint URL:/);
 });
 
-test("Fix falls back to current preprint metadata when no publication is found", async () => {
+test("Update Metadata falls back to current preprint metadata when no publication is found", async () => {
   const { runtime, win, state, calls, item } = fixFixture();
   runtime.finder.find = async () => {
     calls.push("find");
     return { candidates: [], warnings: [], answered: 5 };
   };
-  await runtime.run(win, "fix");
+  await runtime.run(win, "update");
   assert.deepEqual(calls, ["find", "current metadata"]);
   assert.equal(item.itemType, "preprint");
   assert.equal(item.getField("abstractNote"), "Current version abstract");
   assert.match(state.progress.rows[0].detail, /No publication/);
 });
 
-test("Fix directly retrieves metadata for a published item without publication discovery", async () => {
+test("Update Metadata directly retrieves metadata for a published item without publication discovery", async () => {
   const item = new FakeItem();
   Object.assign(item.data, published);
   item.itemTypeID = 2;
   const { runtime, win, calls, state } = fixFixture(item);
-  await runtime.run(win, "fix");
+  await runtime.run(win, "update");
   assert.deepEqual(calls, ["current metadata"]);
   assert.equal(item.itemType, "journalArticle");
   assert.doesNotMatch(item.data.extra, /Preprint URL:/);
 });
 
-test("Fix enriches a missing published DOI without changing item identity", async () => {
+test("Update Metadata enriches a missing published DOI without changing item identity", async () => {
   const item = new FakeItem();
   Object.assign(item.data, published);
   delete item.data.DOI;
@@ -144,7 +144,7 @@ test("Fix enriches a missing published DOI without changing item identity", asyn
     assert.equal(usePreprintLinks, false);
     return find(selected);
   };
-  await runtime.run(win, "fix");
+  await runtime.run(win, "update");
   assert.equal(item.getField("DOI"), published.DOI);
   assert.equal(item.id, 42);
   assert.deepEqual(item.data.attachments, [7]);
@@ -178,7 +178,7 @@ test("DOI-free conference metadata is accepted and an absent DOI does not erase 
     ...item.toJSON(),
     abstractNote: "Accepted conference paper",
   });
-  await runtime.run(win, "fix");
+  await runtime.run(win, "update");
   assert.equal(item.getField("DOI"), "");
   assert.equal(item.getField("abstractNote"), "Accepted conference paper");
   assert.equal(state.progress.rows[0].status, "Updated");
@@ -204,20 +204,20 @@ test("no matching DOI remains a normal no-change result when a publication has n
   runtime.retriever.retrieveCurrent = async () => {
     throw new Error("Item has no valid metadata identifier");
   };
-  await runtime.run(win, "fix");
+  await runtime.run(win, "update");
   assert.equal(item.saved, 0);
   assert.equal(state.progress.rows[0].status, "No changes");
   assert.match(state.progress.rows[0].detail, /No DOI/);
 });
 
-test("Fix preserves discovery warnings when current metadata succeeds", async () => {
+test("Update Metadata preserves discovery warnings when current metadata succeeds", async () => {
   const { runtime, win, state, item } = fixFixture();
   runtime.finder.find = async () => ({
     candidates: [],
     warnings: ["Crossref: 429"],
     answered: 4,
   });
-  await runtime.run(win, "fix");
+  await runtime.run(win, "update");
   assert.equal(item.saved, 1);
   assert.match(state.progress.rows[0].detail, /429/);
   assert.match(state.progress.rows[0].detail, /No match/);
@@ -239,7 +239,7 @@ test("source access warnings do not mark a successful update as a problem", asyn
     warnings: ["DBLP: Error: Access blocked"],
     answered: 5,
   });
-  await runtime.run(win, "fix");
+  await runtime.run(win, "update");
   assert.equal(item.getField("DOI"), published.DOI);
   assert.equal(state.progress.rows[0].status, "Updated");
   assert.equal(state.progress.rows[0].problem, "");
@@ -265,14 +265,14 @@ test("source access warnings mark an unchanged lookup as incomplete", async () =
   runtime.retriever.retrieveCurrent = async () => {
     throw new Error("Item has no valid metadata identifier");
   };
-  await runtime.run(win, "fix");
+  await runtime.run(win, "update");
   assert.equal(state.progress.rows[0].status, "Incomplete");
   assert.equal(state.progress.rows[0].problem, "Access blocked");
 });
 
 test("result rows can select their item in the owner window", async () => {
   const { runtime, win, state } = fixFixture();
-  await runtime.run(win, "fix");
+  await runtime.run(win, "update");
   state.progress.selectItem(42);
   assert.equal(win.selectedItemID, 42);
   assert.equal(win.focused, true);
@@ -303,7 +303,7 @@ test("ambiguous published matches are skipped automatically without fallback or 
       answered: 2,
     };
   };
-  await runtime.run(win, "fix");
+  await runtime.run(win, "update");
   assert.deepEqual(calls, ["find"]);
   assert.equal(item.saved, 0);
   assert.equal(state.progress.rows[0].status, "Skipped");
@@ -317,7 +317,7 @@ test("cancelling publication discovery prevents current-metadata fallback and al
     runtime.cancel();
     return { candidates: [], warnings: [], answered: 1 };
   };
-  await runtime.run(win, "fix");
+  await runtime.run(win, "update");
   assert.deepEqual(calls, ["find"]);
   assert.equal(item.saved, 0);
 });
@@ -328,13 +328,13 @@ test("invalid published metadata cannot silently trigger a different update", as
     calls.push("published metadata");
     return { ...published, itemType: "preprint" };
   };
-  await runtime.run(win, "fix");
+  await runtime.run(win, "update");
   assert.deepEqual(calls, ["find", "published metadata"]);
   assert.equal(item.saved, 0);
   assert.equal(state.progress.rows[0].status, "Failed");
 });
 
-test("Fix corrects an existing ECCV book section locally when metadata retrieval fails", async () => {
+test("Update Metadata corrects an existing ECCV book section locally when metadata retrieval fails", async () => {
   const item = new FakeItem();
   Object.assign(item.data, {
     itemType: "bookSection",
@@ -353,7 +353,7 @@ test("Fix corrects an existing ECCV book section locally when metadata retrieval
       throw new Error("No metadata identifier");
     },
   };
-  await runtime.run(win, "fix");
+  await runtime.run(win, "update");
   assert.equal(item.itemType, "conferencePaper");
   assert.equal(
     item.getField("proceedingsTitle"),
@@ -367,7 +367,7 @@ test("Fix corrects an existing ECCV book section locally when metadata retrieval
   assert.deepEqual(item.data.attachments, [7]);
 });
 
-test("Fix applies the Publication switch to a matched ECCV publication and preserves the preprint item", async () => {
+test("Update Metadata applies the Publication switch to a matched ECCV publication and preserves the preprint item", async () => {
   const { runtime, win, state, item } = fixFixture();
   runtime.retriever.candidate = async () => ({
     ...published,
@@ -387,7 +387,7 @@ test("Fix applies the Publication switch to a matched ECCV publication and prese
       }),
   };
   try {
-    await runtime.run(win, "fix");
+    await runtime.run(win, "update");
     assert.equal(item.itemType, "conferencePaper");
     assert.equal(
       item.getField("proceedingsTitle"),
@@ -407,12 +407,10 @@ test("preferences keep public settings separate from internal conference rules",
   const runtime = new Runtime();
   const saved = [];
   const ids = [
-    "ml-default-action",
-    "ml-default-label",
-    "ml-default-fill",
-    "ml-default-fix",
-    "ml-default-pdf",
+    "ml-find-full-text",
+    "ml-open-blocked",
     "ml-publication-style",
+    "ml-title-math",
     "ml-replace-publication",
     "ml-publication-label",
     "ml-retrieved-names",
@@ -471,7 +469,7 @@ test("preferences keep public settings separate from internal conference rules",
       "utf8",
     );
     assert.doesNotMatch(markup, /type="password"|ml-.*key/);
-    assert.doesNotMatch(markup, /ml-conference-rules|button/);
+    assert.doesNotMatch(markup, /ml-conference-rules|ml-default|button/);
   } finally {
     delete globalThis.Zotero.Prefs;
   }
@@ -534,7 +532,7 @@ test("a linked DOI cannot bypass verification of translated title and authors", 
     ...published,
     title: "Completely unrelated publication",
   });
-  await runtime.run(win, "fix");
+  await runtime.run(win, "update");
   assert.equal(item.saved, 0);
   assert.equal(state.progress.rows[0].status, "Failed");
 });
@@ -589,6 +587,7 @@ test("menu injection and removal are idempotent and stop removes all windows", (
         this.children.push(node);
       },
       remove() {
+        if (!this.parent) return;
         this.parent.children = this.parent.children.filter(
           (node) => node !== this,
         );
@@ -598,12 +597,15 @@ test("menu injection and removal are idempotent and stop removes all windows", (
   const win = { document: doc };
   runtime.inject(win);
   runtime.inject(win);
-  assert.equal(popup.children.length, 4);
-  assert.equal(popup.children[0].tagName, "menuitem");
-  assert.equal(popup.children[0].children.length, 0);
+  assert.equal(popup.children.length, 2);
+  assert.equal(popup.children[0].tagName, "menuseparator");
+  assert.equal(popup.children[1].tagName, "menuitem");
+  assert.equal(popup.children[1].id, "metadata-linter-update");
+  assert.equal(popup.children[1].attributes.label, runtime.s.update);
+  assert.equal(popup.children[1].attributes.tooltiptext, runtime.s.updateHelp);
   assert.equal(
-    popup.children[0].attributes.image,
-    "chrome://zotero/skin/16/universal/plus.svg",
+    popup.children[1].attributes.image,
+    "chrome://zotero/skin/16/universal/refresh.svg",
   );
   assert.equal(popup.listeners.size, 1);
   runtime.stop();
@@ -749,8 +751,8 @@ test("repeating the action while busy does not cancel; explicit cancellation cle
     new Promise((resolve) => {
       finish = resolve;
     });
-  const running = runtime.run(win, "fix");
-  await runtime.run(win, "fix");
+  const running = runtime.run(win, "update");
+  await runtime.run(win, "update");
   assert.equal(runtime.generation, 1);
   assert.equal(state.progress.rows[0].status, "Updating…");
   runtime.cancel();
@@ -779,11 +781,11 @@ test("exact source records with missing authors are checked against the translat
     ...published,
     creators: [{ lastName: "Other", creatorType: "author" }],
   });
-  await runtime.run(win, "fix");
+  await runtime.run(win, "update");
   assert.equal(item.saved, 0);
   assert.equal(state.progress.rows[0].status, "Failed");
 });
-test("published repair preserves populated fields and fixes a known incorrect conference while naming is off", async () => {
+test("Update Metadata preserves populated fields from an unconfirmed source and fixes a known incorrect conference while naming is off", async () => {
   const item = new FakeItem();
   Object.assign(item.data, {
     itemType: "conferencePaper",
@@ -807,7 +809,7 @@ test("published repair preserves populated fields and fixes a known incorrect co
     source: "DOI",
     warnings: [],
   });
-  await runtime.run(win, "fix");
+  await runtime.run(win, "update");
   assert.equal(item.getField("proceedingsTitle"), "CVPR 2024");
   assert.equal(item.getField("publisher"), "My Custom Publisher");
   assert.equal(item.getField("abstractNote"), "My Custom Abstract");
@@ -1010,7 +1012,7 @@ test("one batch updates selected editable papers and continues after an item fai
       };
     },
   };
-  await runtime.run(win, "fix");
+  await runtime.run(win, "update");
   assert.deepEqual(calls, [1, 2, 3]);
   assert.deepEqual(
     items.map((item) => item.saved),
@@ -1066,7 +1068,7 @@ test("a preprint already carrying a published DOI skips title discovery and upgr
     calls.push("DOI");
     return { ...published, publicationEvidence: "identifier" };
   };
-  await runtime.run(win, "fix");
+  await runtime.run(win, "update");
   assert.deepEqual(calls, ["DOI"]);
   assert.equal(item.itemType, "journalArticle");
   assert.equal(item.id, 42);
@@ -1110,7 +1112,7 @@ test("successful retrieval still repairs a proceedings value misplaced in the ol
         }),
     };
     try {
-      await runtime.run(win, "fix");
+      await runtime.run(win, "update");
       assert.equal(
         item.getField("proceedingsTitle"),
         publicationStyle === "short"
@@ -1160,7 +1162,7 @@ test("official DOI-free publication metadata updates in place without broad sear
       proceedingsTitle: "ICLR 2026",
     };
   };
-  await runtime.run(win, "fix");
+  await runtime.run(win, "update");
   assert.equal(translated, 1);
   assert.equal(item.itemType, "conferencePaper");
   assert.equal(item.getField("DOI"), "");
@@ -1175,7 +1177,7 @@ test("an exact PMID is retrieved before title search when DOI is missing", async
     calls.push(source);
     return { ...published, publicationEvidence: "index" };
   };
-  await runtime.run(win, "fix");
+  await runtime.run(win, "update");
   assert.deepEqual(calls, ["PMID"]);
   assert.equal(item.getField("DOI"), published.DOI);
   assert.equal(item.itemType, "journalArticle");
@@ -1209,42 +1211,43 @@ test("unaccepted or mismatched official records cannot bypass publication valida
       proceedingsTitle: "ICLR 2026",
       ...change,
     });
-    await runtime.run(win, "fix");
+    await runtime.run(win, "update");
     assert.equal(item.itemType, "preprint");
     assert.equal(item.getField("DOI"), "");
   }
 });
 
-test("mixed actions for the same item execute once each in submission order", async () => {
+test("repeated Update Metadata requests for the same item queue once and share the batch finder", async () => {
   const { runtime, state, win, item } = fixFixture();
   const calls = [];
   let release;
   const gate = new Promise((resolve) => {
     release = resolve;
   });
+  const finder = runtime.finder;
   const retrieve = runtime.retriever.candidate;
   runtime.retriever.candidate = async (...args) => {
     calls.push("metadata");
     await gate;
     return retrieve(...args);
   };
-  runtime.updatePDF = async (paper) => {
+  runtime.updatePDF = async (paper, _operation, _cache, passedFinder) => {
     assert.equal(paper.id, item.id);
+    assert.equal(passedFinder, finder);
     calls.push("pdf");
     return "added";
   };
-  const running = runtime.run(win, "fill");
-  await runtime.run(win, "pdf");
-  await runtime.run(win, "pdf");
-  await runtime.run(win, "fill");
+  const running = runtime.run(win, "update");
+  await runtime.run(win, "update");
+  await runtime.run(win, "update");
   assert.deepEqual(
     state.progress.rows.map((row) => row.action),
-    ["Complete Metadata", "Update PDF"],
+    ["Update Metadata"],
   );
   release();
   await running;
   assert.deepEqual(calls, ["metadata", "pdf"]);
-  assert.equal(state.progress.rows[1].pdfStatus, "PDF updated");
+  assert.equal(state.progress.rows[0].pdfStatus, "PDF updated");
 });
 
 test("new selections share one queue and completed results remain until the window closes", async () => {
@@ -1300,10 +1303,10 @@ test("new selections share one queue and completed results remain until the wind
       };
     },
   };
-  const running = runtime.run(win, "fix");
+  const running = runtime.run(win, "update");
   const otherWindow = { ZoteroPane: { getSelectedItems: () => items } };
-  await runtime.run(otherWindow, "fix");
-  await runtime.run(otherWindow, "fix");
+  await runtime.run(otherWindow, "update");
+  await runtime.run(otherWindow, "update");
   assert.equal(opened, 1);
   assert.equal(state.progress.total, 3);
   assert.deepEqual(
@@ -1315,7 +1318,7 @@ test("new selections share one queue and completed results remain until the wind
   assert.deepEqual(calls, [1, 2, 3]);
   assert.equal(dialog.closed, false);
   assert.equal(runtime.progressWindow, dialog);
-  await runtime.run(win, "fix");
+  await runtime.run(win, "update");
   assert.equal(opened, 1);
   assert.equal(dialog.closed, false);
   assert.equal(state.progress.rows.length, 4);
@@ -1325,11 +1328,11 @@ test("new selections share one queue and completed results remain until the wind
     ["Updated", "Updated", "Updated"],
   );
   dialog.close();
-  await runtime.run(win, "fix");
+  await runtime.run(win, "update");
   assert.equal(opened, 2);
   assert.equal(state.progress.rows.length, 1);
   runtime.retriever.retrieveCurrent = () => new Promise(() => {});
-  const cancelling = runtime.run(win, "fix");
+  const cancelling = runtime.run(win, "update");
   assert.equal(opened, 2);
   dialog.close();
   await cancelling;
@@ -1380,7 +1383,7 @@ test("DMLNet official IEEE metadata fills DOI despite compound-word title differ
       ],
     }),
   };
-  await runtime.run(win, "fix");
+  await runtime.run(win, "update");
   assert.equal(paper.getField("DOI"), "10.1109/LGRS.2026.3708839");
   assert.equal(paper.getField("title"), originalTitle);
   assert.equal(state.progress.rows[0].status, "Updated");
@@ -1586,7 +1589,7 @@ test("lint repairs arXiv documents locally when retrieval is unavailable", async
       throw new Error("Offline");
     },
   };
-  await runtime.run(win, "fix");
+  await runtime.run(win, "update");
   assert.equal(item.itemType, "preprint");
   assert.equal(item.id, 42);
   assert.equal(item.getField("url"), "https://arxiv.org/abs/2501.01234v1");
@@ -1610,7 +1613,7 @@ test("lint repairs mislabeled conference journals locally without replacing user
       throw new Error("Offline");
     },
   };
-  await runtime.run(win, "fix");
+  await runtime.run(win, "update");
   assert.equal(item.itemType, "conferencePaper");
   assert.equal(
     item.getField("proceedingsTitle"),
@@ -1729,7 +1732,7 @@ test("PDF errors do not alter metadata and are reported separately", async () =>
 });
 
 test("edits made during metadata retrieval are retained without applying stale fields or PDFs", async () => {
-  for (const source of ["publication", "DOI", "fix"]) {
+  for (const source of ["publication", "DOI", "update"]) {
     const item = new FakeItem();
     if (source !== "publication") {
       Object.assign(item.data, published);
@@ -1754,7 +1757,7 @@ test("edits made during metadata retrieval are retained without applying stale f
         warnings: [],
       }),
     };
-    await runtime.run(win, source === "publication" ? "fix" : source);
+    await runtime.run(win, source === "publication" ? "update" : source);
     assert.equal(
       item.getField("abstractNote"),
       "My edit while searching",
@@ -1802,7 +1805,7 @@ test("PDF cancellation retains metadata already saved", async () => {
     runtime.cancel();
     throw new Error("Operation cancelled");
   };
-  await runtime.run(win, "fix");
+  await runtime.run(win, "update");
   assert.equal(item.getField("DOI"), published.DOI);
   assert.equal(state.progress.rows[0].status, "Updated");
   await runtime.run(win, "pdf");
@@ -1822,7 +1825,7 @@ test("a verified unchanged record is not marked incomplete by a failed alternate
       warnings: ["Alternate source: HTTP 403"],
     }),
   };
-  await runtime.run(win, "fix");
+  await runtime.run(win, "update");
   assert.equal(state.progress.rows[0].status, "No changes");
   assert.equal(state.progress.rows[0].problem, "");
   assert.match(state.progress.rows[0].detail, /403/);
@@ -1849,7 +1852,7 @@ test("an existing DOI repairs a wrong title before any title discovery", async (
       retrieveCurrent: async () => ({ metadata, source: "DOI", warnings: [] }),
       candidate: async () => metadata,
     };
-    await runtime.run(win, "fix");
+    await runtime.run(win, "update");
     assert.equal(searches, 0);
     assert.equal(item.getField("title"), published.title);
     assert.equal(item.id, 42);
@@ -1885,112 +1888,147 @@ test("DOI title repair still rejects wrong identifiers and conflicting authors",
         warnings: [],
       }),
     };
-    await runtime.run(win, "fix");
+    await runtime.run(win, "update");
     assert.equal(item.saved, 0);
     assert.equal(item.getField("title"), "Damaged imported title");
   }
 });
 
-test("Fix corrects populated bibliographic fields and authors; Fill preserves them", async () => {
-  for (const mode of ["fix", "fill"]) {
-    const item = new FakeItem();
-    Object.assign(item.data, published, {
-      title: published.title,
-      creators: [
-        { firstName: "Wrong", lastName: "Author", creatorType: "author" },
-      ],
-      date: "1999",
-      pages: "1-2",
-      volume: "1",
-      issue: "1",
-      publisher: "Wrong publisher",
-      publicationTitle: "Wrong journal",
-      abstractNote: "My abstract",
-      language: "zh",
-      ISSN: "0000-0000",
-      url: "https://example.org/my-link",
-      shortTitle: "My short title",
-    });
-    delete item.data.ISBN;
-    item.itemTypeID = 2;
-    const before = structuredClone(item.data);
-    const { runtime, win, state } = runFixture(item);
-    const metadata = {
-      ...published,
-      date: "2026-11-17",
-      pages: "100-112",
-      volume: "9",
-      issue: "3",
-      publisher: "Correct publisher",
-      abstractNote: "Source abstract",
-      language: "en",
-      ISSN: "1234-5678",
-      ISBN: "9781234567890",
-      url: "https://example.org/source",
-      shortTitle: "",
-      publicationEvidence: "identifier",
-    };
-    runtime.finder = {
-      find: async () => {
-        throw new Error("DOI must come first");
-      },
-    };
-    runtime.retriever = {
-      retrieveCurrent: async () => ({ metadata, source: "DOI", warnings: [] }),
-    };
-    let pdfs = 0;
-    runtime.updatePDF = async () => {
-      pdfs++;
-      return "skipped";
-    };
-    await runtime.run(win, mode);
-    for (const field of [
-      "date",
-      "pages",
-      "volume",
-      "issue",
-      "publisher",
-      "publicationTitle",
-      "abstractNote",
-      "language",
-      "ISSN",
-      "url",
-      "creators",
-    ])
-      assert.deepEqual(
-        item.data[field],
-        mode === "fix" ? metadata[field] : before[field],
-        field,
-      );
-    assert.equal(item.getField("ISBN"), metadata.ISBN);
-    assert.equal(item.getField("shortTitle"), "My short title");
-    for (const field of [
-      "extra",
-      "collections",
-      "tags",
-      "relations",
-      "attachments",
-      "notes",
-      "dateAdded",
-    ])
-      assert.deepEqual(item.data[field], before[field], field);
-    assert.equal(pdfs, 0);
-    assert.equal(state.progress.rows[0].status, "Updated");
-  }
-});
-
-test("Fill does not convert types or apply conference formatting overrides", async () => {
-  const { runtime, win, item } = fixFixture();
+test("Update Metadata overwrites populated bibliographic fields and authors while preserving user data", async () => {
+  const item = new FakeItem();
+  Object.assign(item.data, published, {
+    title: published.title,
+    creators: [
+      { firstName: "Wrong", lastName: "Author", creatorType: "author" },
+    ],
+    date: "1999",
+    pages: "1-2",
+    volume: "1",
+    issue: "1",
+    archiveID: "",
+    publisher: "Wrong publisher",
+    publicationTitle: "Wrong journal",
+    abstractNote: "My abstract",
+    language: "zh",
+    ISSN: "0000-0000",
+    url: "https://example.org/my-link",
+    shortTitle: "My short title",
+  });
+  delete item.data.ISBN;
+  item.itemTypeID = 2;
   const before = structuredClone(item.data);
-  await runtime.run(win, "fill");
-  assert.equal(item.itemType, "preprint");
-  assert.deepEqual(item.getCreators(), before.creators);
-  assert.equal(item.getField("date"), before.date);
-  assert.equal(item.getField("url"), before.url);
-  assert.equal(item.getField("extra"), before.extra);
+  const { runtime, win, state } = runFixture(item);
+  const metadata = {
+    ...published,
+    date: "2026-11-17",
+    pages: "100-112",
+    volume: "9",
+    issue: "3",
+    publisher: "Correct publisher",
+    abstractNote: "Source abstract",
+    language: "en",
+    ISSN: "1234-5678",
+    ISBN: "9781234567890",
+    url: "https://example.org/source",
+    shortTitle: "",
+    publicationEvidence: "identifier",
+  };
+  runtime.finder = {
+    find: async () => {
+      throw new Error("DOI must come first");
+    },
+  };
+  runtime.retriever = {
+    retrieveCurrent: async () => ({ metadata, source: "DOI", warnings: [] }),
+  };
+  let pdfs = 0;
+  runtime.updatePDF = async () => {
+    pdfs++;
+    return "skipped";
+  };
+  await runtime.run(win, "update");
+  for (const field of [
+    "date",
+    "pages",
+    "volume",
+    "issue",
+    "publisher",
+    "publicationTitle",
+    "abstractNote",
+    "language",
+    "ISSN",
+    "url",
+    "creators",
+  ])
+    assert.deepEqual(item.data[field], metadata[field], field);
+  assert.equal(item.getField("ISBN"), metadata.ISBN);
+  assert.equal(item.getField("shortTitle"), "My short title");
+  for (const field of [
+    "extra",
+    "collections",
+    "tags",
+    "relations",
+    "attachments",
+    "notes",
+    "dateAdded",
+  ])
+    assert.deepEqual(item.data[field], before[field], field);
+  assert.equal(pdfs, 0);
+  assert.equal(state.progress.rows[0].status, "Updated");
 });
 
-test("Update PDF skips metadata retrieval and default action starts with Fill", async () => {
+test("Update Metadata upgrades a verified arXiv record and rewrites its metadata", async () => {
+  const { runtime, win, item, state } = fixFixture();
+  item.data.abstractNote = "My notes";
+  item.data.DOI = "10.48550/arXiv.2501.01234";
+  const retrieve = runtime.retriever.candidate;
+  runtime.retriever.candidate = async (...args) => ({
+    ...(await retrieve(...args)),
+    abstractNote: "New abstract",
+    creators: [
+      ...published.creators,
+      { firstName: "Mei", lastName: "Wu", creatorType: "author" },
+    ],
+  });
+  runtime.updatePDF = async (paper) => {
+    assert.equal(paper.getField("DOI"), published.DOI);
+    return "added";
+  };
+  await runtime.run(win, "update");
+  assert.equal(item.itemType, published.itemType);
+  assert.equal(item.getField("title"), published.title);
+  assert.equal(item.getField("abstractNote"), "New abstract");
+  assert.deepEqual(
+    item.getCreators().map((creator) => creator.lastName),
+    ["Lu", "Wu"],
+  );
+  assert.equal(item.getField("date"), published.date);
+  assert.equal(item.getField("url"), published.url);
+  assert.match(
+    item.getField("extra"),
+    /Preprint DOI: 10.48550\/arXiv.2501.01234/,
+  );
+  assert.equal(state.progress.rows[0].pdfStatus, "PDF updated");
+});
+
+test("Update Metadata refreshes arXiv metadata when no publication is found and keeps metadata when PDF access fails", async () => {
+  const { runtime, win, item, state } = fixFixture();
+  runtime.finder.find = async () => ({
+    candidates: [],
+    warnings: [],
+    answered: 1,
+  });
+  runtime.updatePDF = async () => {
+    throw new Error("HTTP 403");
+  };
+  await runtime.run(win, "update");
+  assert.equal(item.itemType, "preprint");
+  assert.equal(item.data.abstractNote, "Current version abstract");
+  assert.equal(state.progress.rows[0].status, "Updated");
+  assert.equal(state.progress.rows[0].pdfStatus, "PDF: Access blocked");
+});
+
+test("Find Full Text action leaves item metadata untouched", async () => {
   const item = new FakeItem();
   const { runtime, win, state } = runFixture(item);
   const before = item.toJSON();
@@ -2009,10 +2047,86 @@ test("Update PDF skips metadata retrieval and default action starts with Fill", 
     calls++;
     return "added";
   };
-  assert.equal(runtime.defaultAction(), "fill");
   await runtime.run(win, "pdf");
   assert.equal(calls, 1);
   assert.equal(item.saved, 0);
   assert.deepEqual(item.toJSON(), before);
   assert.equal(state.progress.rows[0].pdfStatus, "PDF updated");
+});
+
+test("browser handoff opens one trusted article on request, never a whole batch", async () => {
+  const original = globalThis.Zotero;
+  try {
+    for (const count of [1, 2]) {
+      const items = Array.from({ length: count }, (_, i) => {
+        const paper = new FakeItem();
+        paper.id += i;
+        Object.assign(paper.data, published, {
+          archiveID: "",
+          DOI: published.DOI + i,
+        });
+        return paper;
+      });
+      const opened = [];
+      globalThis.Zotero = {
+        ...original,
+        Prefs: {
+          get: (key) => (key.endsWith(".openBlocked") ? true : undefined),
+        },
+        launchURL: (url) => opened.push(url),
+      };
+      const { runtime, win, state } = runFixture(items[0]);
+      win.ZoteroPane.getSelectedItems = () => items;
+      runtime.updatePDF = async () => {
+        throw new Error("HTTP 418\nOpen access: timeout");
+      };
+      await runtime.run(win, "pdf");
+      assert.deepEqual(
+        opened,
+        count === 1 ? ["https://doi.org/" + published.DOI + "0"] : [],
+      );
+      const row = state.progress.rows.at(-1);
+      assert.equal(
+        row.articleURL,
+        "https://doi.org/" + published.DOI + (count - 1),
+      );
+      state.progress.openArticle(row);
+      assert.equal(opened.at(-1), row.articleURL);
+      const before = opened.length;
+      state.progress.openArticle({ articleURL: "javascript:alert(1)" });
+      assert.equal(opened.length, before);
+    }
+  } finally {
+    globalThis.Zotero = original;
+  }
+});
+
+test("verified metadata triggers full text search only when available on ordinary articles", async () => {
+  const original = globalThis.Zotero;
+  try {
+    for (const missing of [true, false]) {
+      const paper = new FakeItem();
+      Object.assign(paper.data, published, { archiveID: "" });
+      paper.itemTypeID = 2;
+      globalThis.Zotero = {
+        ...original,
+        Attachments: { canFindFileForItem: () => missing },
+      };
+      const { runtime, win } = runFixture(paper);
+      runtime.retriever.retrieveCurrent = async () => ({
+        source: "DOI",
+        metadata: { ...published, publicationEvidence: "identifier" },
+        warnings: [],
+      });
+      let checks = 0;
+      runtime.updatePDF = async () => {
+        checks++;
+        return "added";
+      };
+      await runtime.run(win, "update");
+      assert.equal(checks, Number(missing));
+    }
+  } finally {
+    globalThis.Zotero = original;
+  }
 });

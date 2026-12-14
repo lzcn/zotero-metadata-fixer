@@ -10,17 +10,25 @@ Find published versions and repair metadata in the original Zotero item.
 
 Requires Zotero 10. Download the XPI from [Releases](https://github.com/lzcn/zotero-metadata-fixer/releases/latest) and install it through **Tools → Plugins → Install Plugin From File**.
 
-Select items and right-click **Complete Metadata**, **Repair Metadata**, or **Update PDF**. Each action has a native icon. The preferred action appears first (initially Complete Metadata); choose it in Settings. While an action runs, you can queue more items or another action for the same paper. Each item and action runs once per batch, in the order added. The results window shows the action and outcome for each row. Hover for details, or click a row to select its item. Cancel or close the window to stop pending work.
+Right-click selected items to run **Update Metadata**. While it runs, you can queue more items; each item runs once per batch, in the order added. The results window shows the outcome for each row. Hover for details, or click a row to select its item. Cancel or close the window to stop pending work.
 
-**Complete Metadata** only fills empty fields and an empty author list, preserving populated values and the item type. **Repair Metadata** includes filling and corrects retrieved bibliographic fields—including authors, date, venue, volume, issue, pages, publisher and identifiers—after confirming the same work. It also finds published versions, repairs record types and formats proceedings titles. Missing source values never erase existing fields. **Update PDF** only checks and updates the PDF. Repair Metadata and Complete Metadata never update PDFs. Updates preserve annotations, notes, collections, tags and relations. Superseded unannotated main PDFs are moved to Trash after a successful replacement. Editing an item during retrieval stops its update. Empty results preserve existing fields.
+**Update Metadata** reads the current identifiers and metadata. For an arXiv preprint it first checks for a verified published version; when one is found, the original item is upgraded in place and its bibliographic fields are rewritten from the formal record. Otherwise it retrieves the authoritative record for the current identifier or title and rewrites the bibliographic fields from a verified match. Existing fields may be overwritten; missing source values do not erase user fields. Unverified or conflicting matches leave the item unchanged.
+
+It also looks for missing PDFs on verified articles and checks for a newer PDF, including on published records that retain the arXiv ID. A failed publisher download leaves the existing PDF intact. A metadata update is kept if the PDF step fails.
+
+**Find Full Text** in the item context menu only fills missing files. The plugin tries the publisher first. For a missing PDF with a DOI, it then asks Zotero for open copies, preferring the published version over an accepted manuscript. In mixed selections, only unsupported items such as PMCID-only records go to Zotero. Its progress window may appear alongside the plugin’s results.
+
+If a site requires verification, click **Open in browser** in the results. Use your usual browser session and drag the downloaded PDF onto the parent item. The plugin does not read browser cookies or import files from your Downloads folder. Batch runs never open tabs automatically.
+
+Zotero annotations prevent PDF updates. Metadata can still be saved. **Annotations embedded in the file by external editors are no longer checked.** They may remain only in the old main PDF, which moves to Trash after a validated replacement. Notes, collections, tags, relations and supplementary files are preserved. Editing an item during retrieval stops its update.
 
 ## Settings
 
-- Choose the default action: Complete Metadata, Repair Metadata or Update PDF.
+- Use Metadata Fixer for Find Full Text (on by default). Turn it off to restore Zotero's command.
+- Optionally open the article in the system browser when a single download is blocked (off by default). Automatic opening is limited to DOI links and recognized HTTPS publication pages.
+- Render LaTeX in the Title column (on by default). For example, `$\ell_1$` appears as ℓ₁. The column also supports `$$...$$`, `\(...\)` and `\[...\]`. Unrecognized formulas stay as typed. Editing, search and citations use the original title.
 - Choose original, standard or short proceedings titles.
 - Show publication abbreviations in Zotero's native column. Disable Zotero Style's Publication Column to avoid conflicts.
-
-Update PDF skips items with annotated PDFs. Otherwise it keeps the latest version, preferring the published version over arXiv. Publisher access is required.
 
 Lookup uses Zotero translators and scholarly metadata services. Conflicting or unverified matches are skipped. Run updates manually. Install plugin updates from XPI.
 
@@ -30,31 +38,30 @@ Existing formal DOIs are queried before title discovery. A matching DOI with a c
 
 Existing formal DOIs use Zotero translators, with DOI content negotiation and single-record Crossref/OpenAlex/DataCite enrichment as fallbacks. Without a formal DOI, lookup proceeds in this order:
 
-1. Check the item's URL for a verified publication.
+1. Check the item URL and any unambiguous CVPR PDF attachment link for a verified publication.
 2. Use venue/year hints, including `Conference:` in Extra, to check official conference paper lists.
 3. Follow repository publication links and check newly discovered conference hints.
 4. Search Crossref/OpenAlex, then DBLP/OpenReview, then Semantic Scholar/PubMed, and finally Google Scholar or publisher search.
 
-A verified match stops further discovery. An unavailable or unverified source falls through; a strong conflict stops automatic updates. Each hinted conference list is attempted once per lookup. Requests share caching, pacing and cooldowns across batches. Blocked sources are paused.
+A verified match stops further discovery. An unavailable or unverified source falls through; a strong conflict stops automatic updates. Each hinted conference list is attempted once per lookup. Requests share caching, pacing and cooldowns across batches; accepted arXiv records, conference lists and shared responses are reused within a batch. Blocked sources are paused.
 
 Candidate HTTP(S) pages and single-record BibTeX are retrieved with Zotero translators and checked against the item's title, authors, publication type, venue and publication status. BibTeX supplied by a verified index is used before requesting its page. This applies to conferences and journals without requiring their names or publisher domains in a catalog. OpenAlex publisher links and PubMed records are retained without a DOI. Conflicting or unverifiable matches leave the item unchanged. Missing DOIs and other unavailable fields stay blank.
 
 Automatic publication upgrades require a completed identifier lookup, an accepted venue record, an official proceedings page or explicit publication evidence from an index. Citation tags or an author-provided BibTeX alone do not prove publication. Author checks compare given names or initials and corroborate multiple authors when both lists provide them. A shared surname alone cannot override conflicting given names. Evidence markers are temporary and are never saved to the library.
 
-Conference-site integrations support NeurIPS (NIPS), ICML and ICLR. Hints locate records and do not prove acceptance. OpenReview submissions and main-conference/workshop identities are checked separately. Accepted OpenReview records are reused within the batch for forum verification and retrieval; contradictory event identities remain visible. Equivalent public records are tried when another source is inaccessible.
+Conference-site integrations support CVPR, NeurIPS (NIPS), ICML and ICLR. For arXiv records marked `[cs.CV]` without a conference hint, the item year can also locate a CVPR list after structured indexes fail. Hints locate records and do not prove acceptance. OpenReview submissions and main-conference/workshop identities are checked separately. Accepted OpenReview records are reused within the batch for forum verification and retrieval; contradictory event identities remain visible. Equivalent public records are tried when another source is inaccessible.
 
 ```mermaid
 flowchart LR
-  A[Selected item] --> B[Identify publication]
-  B --> C[Validate and repair original item]
-  A --> D{Update PDF selected and no annotations?}
+  A[Update Metadata] --> B[Verify publication and update original item]
+  B -->|arXiv or missing PDF| D{No Zotero annotations?}
   D -->|arXiv| E[Compare actual PDF version with arXiv]
   D -->|Published| F[Check publisher PDF validators and hash]
   E --> G[Replace old main PDF after validation]
   F --> G
 ```
 
-arXiv versions come from the attached PDF's first page or a hash-verified download cache, not the item's metadata. Unknown local versions are checked by downloading and comparing file hashes. Published PDF checks retain conditional requests and file deduplication. Annotated PDFs stop PDF updates without stopping metadata repairs. Validated newer PDFs replace old main files, including arXiv manuscripts when a formal publication is found. The original item ID and supplementary files are preserved.
+arXiv versions come from the attached PDF's first page or a hash-verified download cache, not the item's metadata. Unknown local versions are checked by downloading and comparing file hashes. Published PDF checks retain conditional requests and file deduplication. Validated newer PDFs replace old main files, including arXiv manuscripts when a formal publication is found. The original item ID and supplementary files are preserved.
 
 The results window uses a fixed Bear-inspired palette with a compact table and system fonts. Colors follow the system’s light or dark appearance. Settings use Zotero’s native controls.
 

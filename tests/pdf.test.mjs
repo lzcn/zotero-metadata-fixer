@@ -575,7 +575,7 @@ test("annotated arXiv PDFs skip version lookup and downloads", async () => {
   const { item, state, updater, operation, old } = arxivFixture();
   state.annotations = ["highlight"];
   const before = item.toJSON();
-  assert.equal(await updater.update(item, operation), "skipped");
+  assert.equal(await updater.update(item, operation), "annotated");
   assert.equal(state.lookups, 0);
   assert.equal(state.reads, 0);
   assert.equal(state.downloads, 0);
@@ -697,7 +697,7 @@ test("annotated published PDFs are skipped before resolving or downloading anyth
     const updater = new PDFUpdater(zotero, async () => {
       throw new Error("No article request allowed");
     });
-    assert.equal(await updater.update(item, new Operation()), "skipped");
+    assert.equal(await updater.update(item, new Operation()), "annotated");
     assert.equal(old.deleted, false);
     assert.equal(state.downloads, 0);
   }
@@ -714,7 +714,7 @@ test("an arXiv-to-publication transition replaces its manuscript only after a va
       state.annotations = annotated ? ["highlight"] : [];
       assert.equal(
         await updater.update(item, operation),
-        annotated ? "skipped" : "added",
+        annotated ? "annotated" : "added",
       );
       assert.equal(old.deleted, !annotated);
       assert.equal(state.downloads, annotated ? 0 : 1);
@@ -761,4 +761,141 @@ test("ScienceDirect without an available translated PDF does not download its in
   zotero.Utilities.Internal.getFileFromDocument = async () => false;
   assert.equal(await updater.update(item, operation), "unavailable");
   assert.equal(state.downloads, 0);
+});
+
+test("PDF updates do not inspect embedded annotations or pre-scan supplementary files", async () => {
+  const { item, state, updater, operation, old, allAttachments } = fixture();
+  old.hasEmbeddedAnnotations = async () =>
+    assert.fail("Unexpected embedded annotation scan");
+  let reads = 0;
+  allAttachments.push({
+    ...old,
+    id: 9,
+    key: "SUPPLEMENT",
+    get attachmentHash() {
+      reads++;
+      return Promise.resolve("supplement");
+    },
+  });
+  assert.equal(await updater.update(item, operation), "added");
+  assert.equal(state.downloads, 1);
+  assert.equal(reads, 1, "Only hash for deduplication");
+});
+
+test("DOI-linked open files can fill a missing PDF but never replace a user's copy", async () => {
+  for (const missing of [false, true]) {
+    const { item, state, operation, zotero, allAttachments, old } = fixture();
+    if (missing) allAttachments.length = 0;
+    const requests = [];
+    zotero.Utilities.Internal.getOpenAccessPDFURLs = async (doi) => {
+      assert.equal(doi, published.DOI);
+      requests.push("oa");
+      return [
+        {
+          url: "https://arxiv.org/pdf/2501.12345",
+          version: "submittedVersion",
+        },
+        { url: "file:///invalid", version: "publishedVersion" },
+        {
+          url: "https://repo.example/accepted.pdf",
+          version: "acceptedVersion",
+        },
+        { url: "https://repo.example/paper.pdf", version: "publishedVersion" },
+      ];
+    };
+    const download = zotero.HTTP.download;
+    zotero.HTTP.download = async (url, ...rest) => {
+      requests.push(url);
+      return download(url, ...rest);
+    };
+    const updater = new PDFUpdater(zotero, async () => {
+      throw new Error("HTTP 403");
+    });
+    if (missing) {
+      assert.equal(await updater.update(item, operation), "added");
+      assert.deepEqual(requests, ["oa", "https://repo.example/paper.pdf"]);
+      assert.equal(state.imported.length, 1);
+    } else {
+      await assert.rejects(updater.update(item, operation), /HTTP 403/);
+      assert.deepEqual(requests, []);
+      assert.equal(old.deleted, false);
+    }
+  }
+});
+
+test("cancelling an open access lookup prevents late imports", async () => {
+  const { item, state, operation, zotero, allAttachments } = fixture();
+  allAttachments.length = 0;
+  zotero.Utilities.Internal.getOpenAccessPDFURLs = async () => {
+    operation.cancel();
+    return [{ url: "https://repo.example/a.pdf", version: "acceptedVersion" }];
+  };
+  const updater = new PDFUpdater(zotero, async () => {
+    throw new Error("HTTP 403");
+  });
+  await assert.rejects(updater.update(item, operation), /cancelled/i);
+  assert.equal(state.downloads, 0);
+});
+
+test("PDF only uses a verified DOI without rewriting the preprint or later downgrading its file", async () => {
+  const { item, zotero, doc, state, operation, old } = arxivFixture();
+  const before = item.toJSON();
+  const pages = [];
+  const updater = new PDFUpdater(
+    zotero,
+    async (url) => {
+      pages.push(url);
+      return doc;
+    },
+    undefined,
+    async () => assert.fail("unexpected downgrade"),
+  );
+  assert.equal(
+    await updater.update(item, operation, async () => published),
+    "added",
+  );
+  assert.deepEqual(pages, ["https://doi.org/" + published.DOI]);
+  assert.equal(old.deleted, true);
+  assert.deepEqual(item.toJSON(), before);
+  assert.equal(
+    await updater.update(item, operation, async () => undefined),
+    "skipped",
+  );
+  assert.equal(state.downloads, 1);
+});
+
+test("open access does not retry a conflicting article or a failed local import", async () => {
+  for (const conflict of [true, false]) {
+    const { item, state, operation, updater, zotero, allAttachments } =
+      fixture();
+    allAttachments.length = 0;
+    let requests = 0;
+    zotero.Utilities.Internal.getOpenAccessPDFURLs = async () => {
+      requests++;
+      return [];
+    };
+    if (conflict) state.doi = "10.1000/different";
+    else
+      state.saving = async () => {
+        throw new Error("Import failed");
+      };
+    await assert.rejects(
+      updater.update(item, operation),
+      conflict ? /article identity/ : /Import failed/,
+    );
+    assert.equal(requests, 0);
+    assert.equal(state.imported.length, 0);
+  }
+});
+
+test("a DOI stored only in the URL resolves without falling back to a retained preprint DOI", async () => {
+  const { item, state, operation, updater, zotero } = fixture();
+  zotero.Attachments.getFileResolvers = () => [];
+  item.data.DOI = "10.48550/arXiv.2501.01234";
+  assert.equal(await updater.update(item, operation), "skipped");
+  assert.equal(state.downloads, 0);
+  item.data.DOI = "";
+  item.data.url = "https://doi.org/" + published.DOI;
+  assert.equal(await updater.update(item, operation), "added");
+  assert.equal(state.downloads, 1);
 });

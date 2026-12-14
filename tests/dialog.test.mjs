@@ -342,7 +342,7 @@ test("metadata and PDF outcomes render separately with localized, deduplicated d
       rows: [
         {
           title: "Blocked PDF",
-          action: s.pdf,
+          action: s.fullText,
           status: s.noChanges,
           pdfStatus: pdfProblem,
           detail: `${pdfProblem}\nHTTP 403`,
@@ -355,7 +355,7 @@ test("metadata and PDF outcomes render separately with localized, deduplicated d
     };
     const ui = await dialog(state);
     const cell = ui.content.children[0].children[2];
-    assert.equal(ui.content.children[0].children[1].textContent, s.pdf);
+    assert.equal(ui.content.children[0].children[1].textContent, s.fullText);
     assert.equal(cell.textContent, pdfProblem);
     assert.equal(cell.title, [s.noChanges, pdfProblem, "HTTP 403"].join("\n"));
     assert.ok(
