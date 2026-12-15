@@ -8,13 +8,20 @@ const manifest = JSON.parse(
 const directory = new URL(`release/v${pkg.version}/`, root);
 await mkdir(directory, { recursive: true });
 const name = `${pkg.name}.xpi`;
-const bytes = await readFile(new URL(`dist/${name}`, root));
-await copyFile(new URL(`dist/${name}`, root), new URL(name, directory));
+const hashes = new Map();
+for (const file of [name, "metadata-fixer-browser.zip"]) {
+  const source = new URL(`dist/${file}`, root);
+  const checksum = createHash("sha256")
+    .update(await readFile(source))
+    .digest("hex");
+  await copyFile(source, new URL(file, directory));
+  hashes.set(file, checksum);
+}
 await writeFile(
   new URL("SHA256SUMS", directory),
-  `${createHash("sha256").update(bytes).digest("hex")}  ${name}\n`,
+  Array.from(hashes, ([file, hash]) => `${hash}  ${file}\n`).join(""),
 );
-const checksum = createHash("sha256").update(bytes).digest("hex");
+const checksum = hashes.get(name);
 const host = manifest.applications.zotero;
 await writeFile(
   new URL("updates.json", directory),

@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Metadata Fixer</title>
+    <style>
+      :root {
+        color-scheme: light dark;
+        font:
+          15px/1.5 system-ui,
+          sans-serif;
+      }
+      main {
+        max-width: 36rem;
+        margin: 15vh auto;
+        padding: 1.5rem;
+      }
+      h1 {
+        font-size: 1.35rem;
+        margin: 0;
+      }
+      p {
+        margin: 0.65rem 0;
+      }
+      small {
+        opacity: 0.7;
+        overflow-wrap: anywhere;
+      }
+      button {
+        font: inherit;
+        margin: 1rem 0.6rem 0 0;
+        padding: 0.28rem 0.8rem;
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>Metadata Fixer</h1>
+      <p id="status" role="status"></p>
+      <small id="source"></small>
+      <div>
+        <button id="allow" hidden></button><button id="skip" hidden></button>
+      </div>
+    </main>
+    <script type="module" src="transfer.js"></script>
+  </body>
+</html>

@@ -62,7 +62,11 @@ export class SourcePolicy {
     }
   }
 
-  async acquire(url: string, operation: Operation): Promise<() => void> {
+  async acquire(
+    url: string,
+    operation: Operation,
+    interactive = false,
+  ): Promise<() => void> {
     const parsed = new URL(url);
     const key = sourceKey(parsed);
     let release!: () => void;
@@ -81,7 +85,11 @@ export class SourcePolicy {
     try {
       await operation.wait(previous);
       const cooldown = this.cooldowns.get(key);
-      if (cooldown && cooldown.until > Date.now())
+      if (
+        cooldown &&
+        cooldown.until > Date.now() &&
+        !(interactive && cooldown.status === 403)
+      )
         throw Object.assign(
           new Error(
             `Source ${cooldown.status === 429 ? "rate-limited" : "access blocked"}: ${key}`,
@@ -146,10 +154,12 @@ export class SourcePolicy {
     });
   }
 
-  clearAccessBlocks(): void {
-    // DOI redirects and PDF hosts can differ from the verification URL.
-    for (const [key, entry] of this.cooldowns)
-      if (entry.status === 403) this.cooldowns.delete(key);
+  clearAccessBlocks(urls: (string | undefined)[]): void {
+    for (const url of urls) {
+      if (!url) continue;
+      const key = sourceKey(new URL(url));
+      if (this.cooldowns.get(key)?.status === 403) this.cooldowns.delete(key);
+    }
   }
 
   clear(): void {

@@ -1,3 +1,4 @@
+import type { BrowserTransfer } from "./browser-transfer";
 import type { Item, Metadata } from "./model";
 import { resolveArxivPDF } from "./arxiv-pdf";
 import {
@@ -28,6 +29,84 @@ export type PDFResult =
   | "skipped"
   | "annotated";
 
+// Validate the article again after an interactive login. A user can navigate
+// elsewhere in the viewer, and a DOI redirect may lead to a bilingual page.
+export function pdfArticleIdentity(
+  doc: Document,
+  page: string,
+  item: Item,
+  doi?: string,
+  title = item.getField("title"),
+) {
+  const evidence = articleEvidence(doc, page);
+  if (!evidence.doi && !evidence.title) return "unknown";
+  const sameDOI = !!(
+    evidence.doi &&
+    doi &&
+    canonicalDOI(evidence.doi) === canonicalDOI(doi)
+  );
+  if (evidence.doi && doi && !sameDOI) return "conflict";
+  if (evidence.title && titleScore(title, evidence.title) < 0.9) {
+    const alternate =
+      sameDOI &&
+      Array.from(doc.querySelectorAll(".articleEn > h2, .articleCn > h2")).some(
+        (heading) => titleScore(title, heading.textContent || "") >= 0.9,
+      );
+    if (!alternate) return "conflict";
+  }
+  if (sameDOI) return "match";
+  const authors = Array.from(
+    doc.querySelectorAll('meta[name="citation_author"]'),
+    (meta) => meta.getAttribute("content") || "",
+  );
+  return evidence.title && matchesAuthors(item.getCreators(), authors)
+    ? "match"
+    : "conflict";
+}
+
+function articlePDFLinks(doc: Document, page: string, doi?: string): string[] {
+  const article = new URL(page);
+  const links = new Set<string>();
+  for (const meta of Array.from(
+    doc.querySelectorAll('meta[name="citation_pdf_url"]'),
+  )) {
+    const content = meta.getAttribute("content")?.trim();
+    if (!content) continue;
+    const url = new URL(content, article);
+    if (webURL(url.href) && url.href !== article.href) links.add(url.href);
+  }
+  // Journal of Radars publishes a self-link in citation_pdf_url. Its preview
+  // button links to the actual file, with the article DOI in the filename.
+  if (doi && article.hostname === "radars.ac.cn") {
+    for (const link of Array.from(doc.querySelectorAll(".pdfview a[href]"))) {
+      const url = new URL(link.getAttribute("href") || "", article);
+      const id = url.pathname.match(
+        /^\/+(?:cn|en)\/article\/pdf\/preview\/(10\..+)\.pdf$/i,
+      )?.[1];
+      if (
+        url.origin === article.origin &&
+        id &&
+        canonicalDOI(id) === canonicalDOI(doi)
+      )
+        return [url.href];
+    }
+  }
+  return [...links];
+}
+
+// The file extension makes Zotero's MIME fallback accept even a login page.
+async function checkPDFFile(z: any, file: any) {
+  const header = await z.File.getBinaryContentsAsync(file, 1024);
+  if (/^\s*%PDF-\d+\.\d+/.test(header)) return;
+  if (/^(?:\xEF\xBB\xBF)?\s*</.test(header))
+    throw Object.assign(new Error("Downloaded file is not a PDF (HTML)"), {
+      blocked: true,
+    });
+  throw new Error("Downloaded file is not a PDF");
+}
+
+export type ViewerPDF = { url: string; page: string };
+
 // Stage downloads separately; only the short import transaction may change the library.
 export class PDFUpdater {
   constructor(
@@ -36,12 +115,18 @@ export class PDFUpdater {
     private cache = new PDFVersionCache(zotero),
     private arxiv?: (id: string) => Promise<Metadata | undefined>,
     private policy?: SourcePolicy,
+    private browser?: BrowserTransfer,
   ) {}
 
   async update(
     item: Item,
     operation: Operation,
     publication?: () => Promise<Metadata | undefined>,
+    {
+      viewerPDF,
+      localPDF,
+      recheck = false,
+    }: { viewerPDF?: ViewerPDF; localPDF?: string; recheck?: boolean } = {},
   ): Promise<PDFResult> {
     const z = this.zotero;
     const stored = identifiers(item);
@@ -75,6 +160,28 @@ export class PDFUpdater {
         throw new Error("Item changed during PDF update");
     };
     check();
+    // An explicit drop only fills a missing file. It cannot establish that a
+    // user-selected PDF is a newer version or authorize retiring any file.
+    if (localPDF) {
+      if (!missing) return "skipped";
+      const file = z.File.pathToFile(localPDF);
+      if (!/\.pdf$/i.test(localPDF) || !file.isFile())
+        throw new Error("Expected a local PDF");
+      await checkPDFFile(z, file);
+      check();
+      if (
+        attachments().some(
+          (entry: any) => entry.attachmentContentType === "application/pdf",
+        )
+      )
+        return "skipped";
+      await z.Attachments.importFromFile({
+        file,
+        parentItemID: item.id,
+        contentType: "application/pdf",
+      });
+      return "added";
+    }
     const cacheKey = `${item.libraryID}/${item.key}`;
     const previous = this.cache.get(cacheKey);
     const primary = await item.getBestAttachment();
@@ -174,6 +281,8 @@ export class PDFUpdater {
       }
     };
     const errors: string[] = [];
+    let blockedURL: string | undefined;
+    let blockedPDF: ViewerPDF | undefined;
     // A retained manuscript URL must not supply an older PDF for a published DOI.
     const pages = arxiv
       ? [arxiv.page]
@@ -197,6 +306,10 @@ export class PDFUpdater {
     // fails. A repository copy must never replace a user's existing PDF.
     const arxivURL = arxiv?.url;
     async function* sources() {
+      if (viewerPDF) {
+        yield { page: viewerPDF.page, direct: viewerPDF.url };
+        return;
+      }
       for (const page of new Set<string>(pages))
         yield { page, direct: arxivURL };
       if (!missing || arxiv || !ids.DOI) return;
@@ -230,10 +343,30 @@ export class PDFUpdater {
         yield { page, direct };
       }
     }
+    const browser = this.browser;
+    let rateLimited = false;
+    // Exhaust publisher and open copies first. Never open the browser for a
+    // rate limit, a versioned arXiv transfer or an interactive retry.
+    async function* withBrowser() {
+      for await (const source of sources())
+        yield { ...source, viaBrowser: false };
+      const page = webURL(ids.DOI ? doiURL(ids.DOI) : ids.URL);
+      if (
+        browser &&
+        !arxiv &&
+        !viewerPDF &&
+        page?.startsWith("https://") &&
+        !rateLimited
+      ) {
+        yield { page, direct: page, viaBrowser: true };
+      }
+    }
     const downloads = new Set<string>();
-    for await (const { page, direct } of sources()) {
+    for await (const { page, direct, viaBrowser } of withBrowser()) {
       let temporary: any;
       let resolving = true;
+      let requestURL = page;
+      let target: ViewerPDF | undefined;
       try {
         let url: string;
         let referer = page;
@@ -243,41 +376,21 @@ export class PDFUpdater {
         } else {
           const doc = await operation.wait(this.document(page));
           check();
-          const evidence = articleEvidence(doc, doc.location?.href || page);
-          if (!evidence.doi && !evidence.title) continue;
-          const sameDOI = Boolean(
-            evidence.doi &&
-              ids.DOI &&
-              canonicalDOI(evidence.doi) === canonicalDOI(ids.DOI),
+          referer = webURL(doc.location?.href) || page;
+          requestURL = referer;
+          const identity = pdfArticleIdentity(
+            doc,
+            referer,
+            item,
+            ids.DOI,
+            formal?.title,
           );
-          const authors = Array.from(
-            doc.querySelectorAll('meta[name="citation_author"]'),
-            (meta) => meta.getAttribute("content") || "",
-          );
-          if (
-            (evidence.doi &&
-              ids.DOI &&
-              canonicalDOI(evidence.doi) !== canonicalDOI(ids.DOI)) ||
-            (evidence.title &&
-              titleScore(
-                formal?.title || item.getField("title"),
-                evidence.title,
-              ) < 0.9) ||
-            (!sameDOI &&
-              (!evidence.title || !matchesAuthors(item.getCreators(), authors)))
-          ) {
-            // Conflicting article evidence must stop lookup before trusting the DOI.
+          if (identity === "unknown") continue;
+          if (identity === "conflict") {
             resolving = false;
             throw new Error("No matching article identity for PDF");
           }
-          const links = [
-            ...new Set(
-              Array.from(
-                doc.querySelectorAll('meta[name="citation_pdf_url"]'),
-                (meta) => meta.getAttribute("content")?.trim(),
-              ).filter(Boolean),
-            ),
-          ];
+          const links = articlePDFLinks(doc, referer, ids.DOI);
           // ScienceDirect's citation URL can be an HTML redirect page, not the PDF.
           // Its Zotero translator resolves the publisher's current download route.
           const scienceDirect = /(^|\.)sciencedirect\.com$/i.test(
@@ -291,13 +404,15 @@ export class PDFUpdater {
                 );
           check();
           if (!resolved || !resolved.url) continue;
-          referer = doc.location?.href || page;
           url = new URL(resolved.url, referer).href;
-          if (!/^https?:\/\//i.test(url)) throw new Error("Invalid PDF URL");
+          if (!webURL(url) || url === referer) continue;
         }
-        if (downloads.has(url)) continue;
+        requestURL = url;
+        if (!arxiv && (!direct || viewerPDF)) target = { url, page: referer };
+        if (!viaBrowser && downloads.has(url)) continue;
         downloads.add(url);
         const cached =
+          !viaBrowser &&
           previous &&
           previous.source === source &&
           previous.url === url &&
@@ -348,8 +463,9 @@ export class PDFUpdater {
           if (refresh) remember(tracked, cached!.hash, validators);
           return true;
         };
-        if (cached) {
+        if (cached && !viewerPDF) {
           if (
+            !recheck &&
             !cached.etag &&
             !cached.modified &&
             Date.now() >= cached.checked &&
@@ -400,40 +516,83 @@ export class PDFUpdater {
         let release = () => {};
         let response: any;
         resolving = true;
-        const releaseSource = await this.policy?.acquire(url, operation);
+        const releaseSource = viaBrowser
+          ? undefined
+          : await this.policy?.acquire(url, operation, !!viewerPDF);
         try {
-          // Await the actual download so cleanup cannot race a late temporary write.
-          response = await z.HTTP.download(url, file.path, {
-            headers,
-            successCodes: [200, 304],
-            noCache: true,
-            timeout: 20000,
-            errorDelayMax: 0,
-            noRetryOnThrottle: true,
-            cancellerReceiver: (cancel: () => void) => {
-              release();
-              release = operation.onCancel(cancel);
-            },
-          });
+          // Never race temporary directory cleanup against a native file write.
+          if (viaBrowser) {
+            await browser!.download(
+              {
+                url: page,
+                missing,
+                doi: ids.DOI,
+                title: formal?.title || item.getField("title"),
+                creators: formal?.creators || item.getCreators(),
+              },
+              file.path,
+            );
+            check();
+            await checkPDFFile(z, file);
+          } else if (viewerPDF) {
+            await z.BrowserRequest.downloadPDFViaViewer(url, file.path, {});
+            check();
+            await checkPDFFile(z, file);
+            this.policy?.clearAccessBlocks([url]);
+          } else {
+            try {
+              response = await z.HTTP.download(url, file.path, {
+                headers,
+                successCodes: [200, 304],
+                noCache: true,
+                timeout: 30000,
+                errorDelayMax: 0,
+                noRetryOnThrottle: true,
+                cancellerReceiver: (cancel: () => void) => {
+                  release();
+                  release = operation.onCancel(cancel);
+                },
+              });
+              check();
+              if (response.status !== 304) await checkPDFFile(z, file);
+            } catch (error) {
+              check();
+              if (
+                !((error as any)?.status === 403 || (error as any)?.blocked) ||
+                !z.BrowserRequest?.getEntryForURL?.(url)
+              )
+                throw error;
+              // Let Zotero handle supported publisher interstitials. Never
+              // prompt for a CAPTCHA until the user requests the viewer.
+              if (file.exists()) file.remove(false);
+              response = undefined;
+              try {
+                await z.BrowserRequest.downloadPDF(url, file.path, {
+                  shouldDisplayCaptcha: false,
+                });
+              } catch (failure) {
+                check();
+                throw Object.assign(
+                  new Error("PDF access blocked: " + String(failure)),
+                  { blocked: true },
+                );
+              }
+              check();
+              await checkPDFFile(z, file);
+            }
+          }
         } catch (error) {
-          this.policy?.failed(url, error);
+          if (!viaBrowser) this.policy?.failed(url, error);
           throw error;
         } finally {
           release();
           releaseSource?.();
         }
         check();
-        if (response.status === 304) {
+        if (response?.status === 304) {
           if (cached && (await reuse(cached))) return "unchanged";
           throw new Error("Local PDF changed during version check");
         }
-        const mime = await z.MIME.getMIMETypeFromFile(file);
-        if (mime !== "application/pdf")
-          throw new Error(
-            mime === "text/html"
-              ? "Downloaded file is not a PDF (HTML)"
-              : "Downloaded file is not a PDF",
-          );
         resolving = false;
         const hash = await z.Utilities.Internal.md5Async(file.path);
         check();
@@ -450,7 +609,7 @@ export class PDFUpdater {
             remember(
               attachment,
               hash,
-              pdfValidators((name) => response.headers.get(name)),
+              pdfValidators((name) => response?.headers.get(name) ?? null),
             );
             return "unchanged";
           }
@@ -504,7 +663,7 @@ export class PDFUpdater {
         remember(
           attachment,
           hash,
-          pdfValidators((name) => response.headers.get(name)),
+          pdfValidators((name) => response?.headers.get(name) ?? null),
         );
         if (operation.active()) {
           try {
@@ -519,6 +678,20 @@ export class PDFUpdater {
         if (!resolving) throw error;
         const status =
           (error as any)?.status || (error as any)?.xmlhttp?.status;
+        if (Number(status) === 429 || /rate.limit/i.test(String(error)))
+          rateLimited = true;
+        if (
+          !blockedURL &&
+          ([401, 403, 418].includes(status) ||
+            (error as any)?.blocked ||
+            /access blocked|not a PDF \(HTML\)/i.test(String(error)))
+        ) {
+          blockedPDF = target;
+          blockedURL =
+            webURL((error as any)?.xmlhttp?.responseURL) ||
+            webURL((error as any)?.destination) ||
+            requestURL;
+        }
         errors.push(
           `${page}: ${status ? "HTTP " + status + " " : ""}${String(error)}`,
         );
@@ -526,7 +699,11 @@ export class PDFUpdater {
         if (temporary?.exists()) temporary.remove(true);
       }
     }
-    if (errors.length) throw new Error(errors.join("\n"));
+    if (errors.length)
+      throw Object.assign(new Error(errors.join("\n")), {
+        blockedURL: viewerPDF?.url || blockedURL,
+        blockedPDF: viewerPDF || blockedPDF,
+      });
     return "unavailable";
   }
 }

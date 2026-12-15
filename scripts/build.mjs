@@ -27,7 +27,9 @@ for (const arg of args) {
   }
 }
 const stateFile = join(root, "build", "state.json");
-const output = join(root, "dist", `${pkg.name}.xpi`);
+const outputs = [`${pkg.name}.xpi`, "metadata-fixer-browser.zip"].map((name) =>
+  join(root, "dist", name),
+);
 
 function fingerprint(paths, metadataOnly = false) {
   const hash = createHash("sha256");
@@ -82,6 +84,7 @@ function inputs() {
     "package-lock.json",
     "manifest.json",
     "bootstrap.js",
+    "browser-extension",
     "prefs.js",
     "LICENSE",
     "THIRD-PARTY-NOTICES",
@@ -114,7 +117,7 @@ try {
 const fresh =
   !args.has("--force") &&
   previous?.input === before &&
-  existsSync(output) &&
+  outputs.every((path) => existsSync(path)) &&
   previous.output === fingerprint(["dist"]);
 
 if (fresh && !args.has("--check")) {
@@ -122,7 +125,7 @@ if (fresh && !args.has("--check")) {
 } else {
   // Invalidate cached success before any step that can fail.
   rmSync(stateFile, { force: true });
-  if (!fresh) rmSync(output, { force: true });
+  if (!fresh) for (const output of outputs) rmSync(output, { force: true });
   console.log("Checking types...");
   if (process.env.npm_execpath) {
     run(process.execPath, [process.env.npm_execpath, "run", "typecheck"]);
@@ -133,8 +136,9 @@ if (fresh && !args.has("--check")) {
     console.log("Bundling and packaging plugin...");
     run(process.execPath, [join(root, "scripts", "build-package.mjs")]);
   }
-  if (!existsSync(output))
-    throw new Error(`Build did not produce output: ${output}`);
+  for (const output of outputs)
+    if (!existsSync(output))
+      throw new Error(`Build did not produce output: ${output}`);
   const after = inputs();
   if (after !== before)
     throw new Error("Inputs changed during the build; run the build again.");

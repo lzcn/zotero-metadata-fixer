@@ -108,6 +108,9 @@ function fixture() {
     },
     Utilities: { Internal: { md5Async: async () => state.hash } },
     File: {
+      getBinaryContentsAsync: async () =>
+        state.sample ??
+        (state.mime === "application/pdf" ? "%PDF-1.7" : "  <!doctype html>"),
       pathToFile: file,
       getValidFileName: (name) => name,
       copyToUnique: (_, target) => target,
@@ -471,6 +474,18 @@ test("sources without validators reuse for 24 hours without sliding the expiry",
   } finally {
     Date.now = now;
   }
+});
+
+test("explicit PDF updates recheck a source without validators within 24 hours", async () => {
+  const { item, state, operation, updater } = fixture();
+  await updater.update(item, operation);
+  state.hash = "revision2";
+  assert.equal(
+    await updater.update(item, operation, undefined, { recheck: true }),
+    "added",
+  );
+  assert.equal(state.downloads, 2);
+  assert.equal(state.imported.length, 2);
 });
 
 test("missing or edited local PDFs invalidate version reuse", async () => {
@@ -898,4 +913,203 @@ test("a DOI stored only in the URL resolves without falling back to a retained p
   item.data.url = "https://doi.org/" + published.DOI;
   assert.equal(await updater.update(item, operation), "added");
   assert.equal(state.downloads, 1);
+});
+
+test("Journal of Radars resolves the bilingual DOI and ignores the article self-link", async () => {
+  for (const conflict of [false, true]) {
+    const { item, state, doc, zotero, updater, operation } = fixture();
+    item.data.title =
+      "A Progressive EEG-supervised Method for Contactless Sleep Monitoring";
+    item.data.DOI = "10.12000/JR26120";
+    state.doi = conflict ? "10.12000/JR26121" : item.data.DOI;
+    state.title = "基于脑电信息监督的渐进式非接触睡眠监测方法";
+    doc.location.href = "https://radars.ac.cn/cn/article/doi/10.12000/JR26120";
+    const preview =
+      "https://radars.ac.cn//cn/article/pdf/preview/10.12000/JR26120.pdf";
+    const query = doc.querySelectorAll;
+    doc.querySelectorAll = (selector) => {
+      if (selector.includes(".articleEn"))
+        return [{ textContent: item.data.title }];
+      if (selector.includes(".pdfview"))
+        return [preview.replace("120.pdf", "121.pdf"), preview].map((url) => ({
+          getAttribute: () => url,
+        }));
+      if (selector.includes("citation_pdf_url"))
+        return [{ getAttribute: () => doc.location.href }];
+      return query(selector);
+    };
+    const download = zotero.HTTP.download;
+    zotero.HTTP.download = (url, ...args) => {
+      assert.equal(url, preview);
+      return download(url, ...args);
+    };
+    if (conflict) {
+      await assert.rejects(updater.update(item, operation), /article identity/);
+      assert.equal(state.downloads, 0);
+    } else {
+      assert.equal(await updater.update(item, operation), "added");
+      assert.equal(state.downloads, 1);
+    }
+  }
+});
+
+test("an HTML security page with a PDF filename cannot replace an existing attachment", async () => {
+  const { item, state, zotero, updater, operation } = fixture();
+  state.sample = "\r\n   <!DOCTYPE html><title>安全验证</title>";
+  let target;
+  await assert.rejects(updater.update(item, operation), (error) => {
+    target = error.blockedPDF;
+    return target?.url === "https://publisher.example/current.pdf";
+  });
+  assert.deepEqual(state.trashed, []);
+  assert.equal(state.imported.length, 0);
+  zotero.BrowserRequest = {
+    downloadPDFViaViewer: async (url) => {
+      assert.equal(url, target.url);
+      state.sample = "%PDF-1.6";
+    },
+  };
+  assert.equal(
+    await updater.update(item, operation, undefined, { viewerPDF: target }),
+    "added",
+  );
+  assert.equal(state.imported.length, 1);
+  assert.equal(state.downloads, 1);
+});
+
+test("supported publisher interstitials use Zotero without unsolicited viewer windows", async () => {
+  const { item, state, zotero, updater, operation } = fixture();
+  state.downloading = async () => {
+    throw Object.assign(new Error("HTTP 403"), { status: 403 });
+  };
+  zotero.BrowserRequest = {
+    getEntryForURL: () => ({}),
+    downloadPDF: async (url, path, options) => {
+      assert.equal(options.shouldDisplayCaptcha, false);
+      assert.equal(url, "https://publisher.example/current.pdf");
+      assert.match(path, /document.pdf$/);
+    },
+  };
+  assert.equal(await updater.update(item, operation), "added");
+  assert.equal(state.imported.length, 1);
+});
+
+test("a local drop can only fill a missing PDF and never triggers a network request", async () => {
+  const { item, state, operation, updater, zotero, allAttachments } = fixture();
+  const options = { localPDF: "/tmp/selected.pdf" };
+  const imported = [];
+  zotero.Attachments.importFromFile = async (args) => imported.push(args);
+  zotero.File.pathToFile = (path) => ({ path, isFile: () => true });
+  assert.equal(
+    await updater.update(item, operation, undefined, options),
+    "skipped",
+  );
+  assert.equal(imported.length, 0);
+  allAttachments.length = 0;
+  state.sample = "  <!DOCTYPE html><title>Just a moment...</title>";
+  await assert.rejects(
+    updater.update(item, operation, undefined, options),
+    /not a PDF/,
+  );
+  assert.equal(imported.length, 0);
+  state.sample = "%PDF-1.6";
+  assert.equal(
+    await updater.update(item, operation, undefined, options),
+    "added",
+  );
+  assert.equal(imported.length, 1);
+  assert.equal(imported[0].parentItemID, item.id);
+  assert.equal(imported[0].file.path, options.localPDF);
+  assert.equal(state.downloads, 0);
+  assert.deepEqual(state.trashed, []);
+});
+
+test("a PDF added or a cancellation during local validation prevents a second attachment", async () => {
+  for (const cancel of [true, false]) {
+    const { item, operation, updater, zotero, allAttachments, old } = fixture();
+    allAttachments.length = 0;
+    zotero.File.pathToFile = (path) => ({ path, isFile: () => true });
+    zotero.File.getBinaryContentsAsync = async () => {
+      if (cancel) operation.cancel();
+      else allAttachments.push(old);
+      return "%PDF-1.6";
+    };
+    zotero.Attachments.importFromFile = async () =>
+      assert.fail("Unexpected import");
+    const pending = updater.update(item, operation, undefined, {
+      localPDF: "/tmp/test.pdf",
+    });
+    if (cancel) await assert.rejects(pending, /cancelled/);
+    else assert.equal(await pending, "skipped");
+  }
+});
+
+test("automatic browser transfer follows publisher and open-copy attempts and keeps annotation guards", async () => {
+  for (const outcome of [
+    "open",
+    "browser",
+    "annotated",
+    "throttled",
+    "login",
+    "changed",
+  ]) {
+    const { item, zotero, state, allAttachments, operation } = fixture();
+    if (outcome !== "annotated") allAttachments.length = 0;
+    else state.annotations = [{}];
+    const requests = [];
+    const resolve = async () => {
+      requests.push("publisher");
+      throw Object.assign(new Error("Access denied"), {
+        status: outcome === "throttled" ? 429 : 403,
+      });
+    };
+    zotero.Utilities.Internal.getOpenAccessPDFURLs = async () => {
+      requests.push("open");
+      return outcome === "open"
+        ? [
+            {
+              url: "https://repository.example/paper.pdf",
+              version: "publishedVersion",
+            },
+          ]
+        : [];
+    };
+    const browser = {
+      download: async (paper) => {
+        requests.push("browser");
+        assert.equal(paper.doi, published.DOI);
+        if (outcome === "login") state.sample = "<html>Verify</html>";
+        if (outcome === "changed") item.data.title = "Edited while waiting";
+      },
+    };
+    const updater = new PDFUpdater(
+      zotero,
+      resolve,
+      undefined,
+      undefined,
+      undefined,
+      browser,
+    );
+    const task = updater.update(item, operation);
+    if (outcome === "annotated") assert.equal(await task, "annotated");
+    else if (
+      outcome === "login" ||
+      outcome === "changed" ||
+      outcome === "throttled"
+    )
+      await assert.rejects(task, /HTML|changed|429/);
+    else assert.equal(await task, "added");
+    assert.equal(
+      state.imported.length,
+      ["open", "browser"].includes(outcome) ? 1 : 0,
+    );
+    assert.deepEqual(
+      requests,
+      outcome === "annotated"
+        ? []
+        : ["throttled", "open"].includes(outcome)
+          ? ["publisher", "open"]
+          : ["publisher", "open", "browser"],
+    );
+  }
 });

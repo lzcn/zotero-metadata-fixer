@@ -1,4 +1,4 @@
-import { build } from "esbuild";
+import { build, transform } from "esbuild";
 import { zipSync, unzipSync } from "fflate";
 import { readFile, readdir, mkdir, writeFile, rename } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
@@ -76,6 +76,37 @@ assert.ok(unpacked["content/runtime.js"]);
 assert.ok(unpacked["data/conferences.json"]);
 await mkdir(root + "dist", { recursive: true });
 const output = root + "dist/" + pkg.name + ".xpi";
+// The WebExtension is loaded by a browser and must not be bundled into the XPI.
+const extension = {};
+for (const name of (await readdir(root + "browser-extension")).sort()) {
+  if (!/^[a-z-]+\.(?:json|html|js)$/.test(name)) continue;
+  extension[name] = await readFile(root + "browser-extension/" + name);
+  if (name.endsWith(".js"))
+    await transform(extension[name].toString(), { sourcefile: name });
+}
+const webManifest = JSON.parse(extension["manifest.json"].toString());
+assert.equal(webManifest.manifest_version, 3);
+assert.ok(extension[webManifest.background.service_worker]);
+assert.ok(extension["transfer.html"]);
+webManifest.icons = {};
+for (const size of [16, 48, 96]) {
+  const path = "icons/icon-" + size + ".png";
+  webManifest.icons[size] = path;
+  extension[path] = files[path];
+  assert.ok(extension[path]);
+}
+extension["manifest.json"] = Buffer.from(JSON.stringify(webManifest, null, 2));
+const browserZip = zipSync(extension, {
+  level: 9,
+  mtime: new Date("2020-01-01T00:00:00Z"),
+});
+const browserOutput = root + "dist/metadata-fixer-browser.zip";
+await writeFile(browserOutput + ".tmp", browserZip);
 await writeFile(`${output}.tmp`, bytes);
+await rename(browserOutput + ".tmp", browserOutput);
 await rename(`${output}.tmp`, output);
 console.log(`Built dist/${pkg.name}.xpi (${bytes.length} bytes)`);
+
+console.log(
+  "Built dist/metadata-fixer-browser.zip (" + browserZip.length + " bytes)",
+);

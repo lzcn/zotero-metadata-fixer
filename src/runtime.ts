@@ -17,7 +17,14 @@ import { PublicationFinder, type Network } from "./providers";
 import { MetadataRetriever } from "./translate";
 import { applyPlan, fingerprint } from "./update";
 import { Operation } from "./operation";
-import { PDFUpdater, type PDFResult } from "./pdf";
+import {
+  PDFUpdater,
+  pdfArticleIdentity,
+  type ViewerPDF,
+  type PDFResult,
+} from "./pdf";
+import { BrowserTransfer, TRANSFER_PREF } from "./browser-transfer";
+import { useExternalBrowser, watchArticle } from "./article-viewer";
 import { PDFVersionCache } from "./pdf-cache";
 import { SourcePolicy } from "./source-policy";
 import { checkAccess, classifyProblem, parseJSONResponse } from "./responses";
@@ -53,6 +60,12 @@ function articlePage(ids: ReturnType<typeof identifiers>) {
   return webURL(ids.DOI && !preprintDOI(ids.DOI) ? doiURL(ids.DOI) : ids.URL);
 }
 
+function canUpdatePDF(item: Item) {
+  return (
+    Zotero.Libraries.get(item.libraryID).filesEditable && supportsPDF(item)
+  );
+}
+
 function canFindPDF(item: Item) {
   return Zotero.Attachments?.canFindFileForItem(item) && supportsPDF(item);
 }
@@ -63,6 +76,20 @@ function supportsPDF(item: Item) {
 }
 
 type Action = RetrievalSource | "update" | "pdf";
+
+type PDFRetry = {
+  item: Item;
+  row: any;
+  baseline: string;
+  missingOnly: boolean;
+  blockedURL?: string;
+  rowURL: string;
+  document?: Document;
+  viewerPDF?: ViewerPDF;
+  localPDF?: string;
+  metadataStatus: string;
+  publication?: Metadata;
+};
 
 declare const Zotero: any;
 declare const MLRootURI: string;
@@ -82,7 +109,10 @@ export class Runtime {
   private registeringPreferences = false;
   private settingsCache?: { raw?: string; value: ConferenceSettings };
   private operation?: Operation;
+  private browser?: BrowserTransfer;
   private sourcePolicy = new SourcePolicy();
+  private retries = new Map<any, PDFRetry>();
+  private viewers = new Map<any, () => void>();
   private responses = new WeakMap<Operation, Map<string, Promise<string>>>();
   private operationWindow?: any;
   private dialogOwners = new Map<any, any>();
@@ -231,10 +261,10 @@ export class Runtime {
         : response.responseText;
     } catch (error) {
       // A publisher challenge after a redirect must not cool down all DOIs.
-      this.sourcePolicy.failed(
-        webURL((error as any)?.xmlhttp?.responseURL) || destination,
-        error,
-      );
+      destination = webURL((error as any)?.xmlhttp?.responseURL) || destination;
+      this.sourcePolicy.failed(destination, error);
+      if ((error as any)?.blocked)
+        Object.assign(error as object, { destination });
       throw error;
     } finally {
       release();
@@ -271,36 +301,61 @@ export class Runtime {
     if (!popup) return;
     const separator = doc.createXULElement("menuseparator");
     separator.id = "metadata-linter-actions";
-    const update = doc.createXULElement("menuitem");
-    update.id = "metadata-linter-update";
-    update.setAttribute("label", this.s.update);
-    update.setAttribute("tooltiptext", this.s.updateHelp);
-    update.setAttribute("class", "menuitem-iconic");
-    update.setAttribute(
-      "image",
-      "chrome://zotero/skin/16/universal/refresh.svg",
-    );
-    update.addEventListener(
-      "command",
-      () => {
-        void this.run(win, "update").catch((error) => Zotero.logError(error));
-      },
-      false,
-      true,
-    );
     popup.appendChild(separator);
-    popup.appendChild(update);
+    const addAction = (
+      source: "update" | "pdf",
+      label: string,
+      help: string,
+      icon: string,
+    ) => {
+      const action = doc.createXULElement("menuitem");
+      action.id = "metadata-linter-" + source;
+      action.setAttribute("label", label);
+      action.setAttribute("tooltiptext", help);
+      action.setAttribute("class", "menuitem-iconic");
+      action.setAttribute(
+        "image",
+        "chrome://zotero/skin/16/universal/" + icon + ".svg",
+      );
+      action.addEventListener(
+        "command",
+        () => {
+          void this.run(win, source).catch((error) => Zotero.logError(error));
+        },
+        false,
+        true,
+      );
+      popup.appendChild(action);
+      return action;
+    };
+    const update = addAction(
+      "update",
+      this.s.update,
+      this.s.updateHelp,
+      "refresh",
+    );
+    const pdf = addAction(
+      "pdf",
+      this.s.updatePDF,
+      this.s.updatePDFHelp,
+      "attachment",
+    );
     const showing = (event: Event) => {
       if (event.target !== popup) return;
       const selected: Item[] = win.ZoteroPane.getSelectedItems().filter(
         (item: Item) =>
           item.isRegularItem() && item.isEditable() && !item.deleted,
       );
-      separator.hidden = update.hidden = !selected.length;
-      const queued = this.queued.get("update");
+      separator.hidden = update.hidden = pdf.hidden = !selected.length;
+      const stopping = this.busy && !this.operation?.active();
       update.disabled =
-        (this.busy && !this.operation?.active()) ||
-        !selected.some((item) => !queued?.has(item.id));
+        stopping ||
+        !selected.some((item) => !this.queued.get("update")?.has(item.id));
+      pdf.disabled =
+        stopping ||
+        !selected.some(
+          (item) => !this.queued.get("pdf")?.has(item.id) && canUpdatePDF(item),
+        );
     };
     // Split mixed selections once. Native-only resolvers (e.g. PMCID)
     // must not take the whole batch away from the plugin.
@@ -342,6 +397,7 @@ export class Runtime {
     this.windows.set(win, () => {
       find?.removeEventListener("command", findFullText, true);
       popup.removeEventListener("popupshowing", showing);
+      pdf.remove();
       update.remove();
       separator.remove();
     });
@@ -402,7 +458,14 @@ export class Runtime {
     return { window: dialog, result };
   }
 
+  private stopViewers() {
+    for (const stop of this.viewers.values()) stop();
+    for (const row of this.retries.keys()) row.canRetry = row.canDrop = false;
+    this.retries.clear();
+  }
+
   cancel(): void {
+    this.stopViewers();
     ++this.generation;
     this.operation?.cancel();
     if (this.progressState) {
@@ -526,6 +589,8 @@ export class Runtime {
           Boolean(event.target.checked),
           true,
         ),
+      "ml-browser-pdf": (event) =>
+        Zotero.Prefs.set(TRANSFER_PREF, event.target.value, true),
       "ml-open-blocked": (event) =>
         Zotero.Prefs.set(BROWSER_PREF, Boolean(event.target.checked), true),
       "ml-publication-style": (event) =>
@@ -547,6 +612,10 @@ export class Runtime {
     if (!this.alive) return;
     for (const [id, text] of Object.entries({
       "ml-find-full-text": this.s.findFullText,
+      "ml-browser-label": this.s.browserLabel,
+      "ml-browser-off": this.s.browserOff,
+      "ml-browser-default": this.s.browserDefault,
+      "ml-browser-chrome": "Google Chrome",
       "ml-open-blocked": this.s.openBlocked,
       "ml-title-math": this.s.titleMath,
       "ml-replace-publication": this.s.replacePublication,
@@ -570,6 +639,9 @@ export class Runtime {
       this.columns.publicationEnabled();
     doc.getElementById("ml-find-full-text").checked =
       Zotero.Prefs.get(FIND_FULL_TEXT_PREF, true) !== false;
+    doc.getElementById("ml-browser-chrome").hidden = !Zotero.isMac;
+    doc.getElementById("ml-browser-pdf").value =
+      Zotero.Prefs.get(TRANSFER_PREF, true) || "off";
     doc.getElementById("ml-open-blocked").checked =
       Zotero.Prefs.get(BROWSER_PREF, true) === true;
     doc.getElementById("ml-publication-style").value =
@@ -624,12 +696,43 @@ export class Runtime {
       throw new Error(this.s.unsupported);
   }
 
-  private enqueue(items: Item[], source: Action, missingOnly: boolean): void {
+  private enqueue(
+    items: Item[],
+    source: Action,
+    missingOnly: boolean,
+    retry?: PDFRetry,
+  ): void {
     const state = this.progressState;
     let queued = this.queued.get(source);
     if (!queued) {
       queued = new Set();
       this.queued.set(source, queued);
+    }
+    if (retry) {
+      this.viewers.get(retry.row)?.();
+      this.retries.delete(retry.row);
+      queued.add(retry.item.id);
+      Object.assign(retry.row, {
+        status: this.s.waiting,
+        canRetry: false,
+        external: false,
+        canDrop: false,
+        articleURL: undefined,
+        pdfStatus: "",
+        problem: "",
+        detail: "",
+      });
+      const task = {
+        item: retry.item,
+        source: "pdf",
+        row: retry.row,
+        missingOnly: retry.missingOnly,
+        retry,
+      };
+      if (retry.document || retry.viewerPDF || retry.localPDF)
+        state.tasks.splice(state.next, 0, task);
+      else state.tasks.push(task);
+      return;
     }
     for (const item of items) {
       if (queued.has(item.id)) continue;
@@ -640,7 +743,9 @@ export class Runtime {
           source === "update"
             ? this.s.update
             : source === "pdf"
-              ? this.s.fullText
+              ? missingOnly
+                ? this.s.fullText
+                : this.s.updatePDF
               : source,
         title: item.getField("title"),
         status: this.s.waiting,
@@ -741,7 +846,10 @@ export class Runtime {
     cache: PDFVersionCache,
     finder: PublicationFinder,
     publication?: () => Promise<Metadata | undefined>,
+    retry?: PDFRetry,
+    recheck = false,
   ) {
+    let article = retry?.document;
     const arxiv = async (id: string) => {
       const source =
         typeof finder.arxiv === "function"
@@ -751,17 +859,106 @@ export class Runtime {
     };
     return new PDFUpdater(
       Zotero,
-      (url) => this.request(url, operation, "document"),
+      async (url) => {
+        if (!article) return this.request(url, operation, "document");
+        const verified = article;
+        article = undefined;
+        return verified;
+      },
       cache,
       arxiv,
       this.sourcePolicy,
-    ).update(item, operation, publication);
+      retry ? undefined : this.browser,
+    ).update(item, operation, publication, {
+      viewerPDF: retry?.viewerPDF,
+      localPDF: retry?.localPDF,
+      recheck,
+    });
+  }
+
+  private openArticle(win: any, row: any) {
+    const state = this.progressState;
+    const dialog = this.progressWindow;
+    const url = webURL(row.articleURL);
+    if (!url || !this.alive || win.closed || dialog?.closed) return;
+    try {
+      if (row.external) {
+        Zotero.launchURL(url);
+        return;
+      }
+      const retry = this.retries.get(row);
+      const resume = (task: PDFRetry) => {
+        void this.run(win, "pdf", {
+          items: [task.item],
+          batch: true,
+          retry: task,
+        }).catch((error) => Zotero.logError(error));
+      };
+      if (retry?.viewerPDF && Zotero.BrowserRequest?.downloadPDFViaViewer) {
+        resume(retry);
+        return;
+      }
+      // No isolated userContextId: the viewer must share Zotero's default
+      // cookie jar so verification cookies are reused by HTTP downloads.
+      const viewer = Zotero.openInViewer(url, { allowJavaScript: true });
+      Zotero.Utilities?.Internal?.activate?.(viewer);
+      if (!retry || !viewer?.addEventListener || this.viewers.has(row)) return;
+      const { item, publication } = retry;
+      const stop = watchArticle(
+        viewer,
+        Zotero,
+        (doc) => {
+          if (
+            !this.alive ||
+            win.closed ||
+            dialog?.closed ||
+            this.progressState !== state ||
+            state.cancelled ||
+            this.retries.get(row) !== retry
+          )
+            return true;
+          if (item.deleted || fingerprint(item) !== retry.baseline) {
+            this.retries.delete(row);
+            row.pdfStatus = this.s.itemChanged;
+            row.articleURL = undefined;
+            dialog?.renderProgress?.();
+            return true;
+          }
+          const page = doc.location.href;
+          if (
+            pdfArticleIdentity(
+              doc,
+              page,
+              item,
+              String(publication?.DOI || identifiers(item).DOI || ""),
+              publication?.title,
+            ) !== "match"
+          )
+            return false;
+          this.sourcePolicy.clearAccessBlocks([url, page, retry.blockedURL]);
+          resume({ ...retry, document: doc });
+          return true;
+        },
+        () => {
+          this.viewers.delete(row);
+          row.verifying = false;
+          if (!dialog?.closed) dialog?.renderProgress?.();
+        },
+      );
+      row.verifying = true;
+      row.external = true;
+      this.viewers.set(row, stop);
+      dialog?.renderProgress?.();
+    } catch (error) {
+      Zotero.logError(error);
+      Zotero.alert(win, this.s.name, this.s.browserFailed);
+    }
   }
 
   async run(
     win: any,
     source: Action,
-    fullText?: { items: Item[]; batch: boolean },
+    fullText?: { items: Item[]; batch: boolean; retry?: PDFRetry },
   ): Promise<void> {
     if (!this.alive) return;
     const missingOnly = Boolean(fullText);
@@ -769,14 +966,18 @@ export class Runtime {
       fullText?.items ??
       win.ZoteroPane.getSelectedItems().filter(
         (item: Item) =>
-          item.isRegularItem() && item.isEditable() && !item.deleted,
+          item.isRegularItem() &&
+          item.isEditable() &&
+          !item.deleted &&
+          (source !== "pdf" || canUpdatePDF(item)),
       );
     if (!selected.length) {
       Zotero.alert(win, this.s.name, this.s.empty);
       return;
     }
     if (this.busy) {
-      if (this.operation?.active()) this.enqueue(selected, source, missingOnly);
+      if (this.operation?.active())
+        this.enqueue(selected, source, missingOnly, fullText?.retry);
       this.progressWindow?.focus?.();
       return;
     }
@@ -809,9 +1010,11 @@ export class Runtime {
           tasks: [],
           finished: false,
         };
+    if (!reuse) this.stopViewers();
     state.finished = false;
     state.cancelled = false;
     state.tasks = [];
+    state.next = 0;
     let progress: ReturnType<Runtime["open"]>;
     try {
       progress = reuse
@@ -829,31 +1032,37 @@ export class Runtime {
     this.progressState = state;
     this.progressResult = progress.result;
     state.cancel = () => this.cancel();
-    state.openArticle = (row: any) => {
-      const url = webURL(row.articleURL);
-      if (!url || !this.alive || win.closed || progress.window.closed) return;
-      try {
-        // No isolated userContextId: the viewer must share Zotero's default
-        // cookie jar so verification cookies are reused by HTTP downloads.
-        const viewer = Zotero.openInViewer(url, { allowJavaScript: true });
-        this.sourcePolicy.clearAccessBlocks();
-        Zotero.Utilities?.Internal?.activate?.(viewer);
-      } catch (error) {
-        Zotero.logError(error);
-        Zotero.alert(win, this.s.name, this.s.browserFailed);
-      }
+    state.openArticle = (row: any) => this.openArticle(win, row);
+    state.dropPDF = (row: any, path: string) => {
+      const retry = this.retries.get(row);
+      if (
+        !retry ||
+        !row.canDrop ||
+        !path ||
+        state.cancelled ||
+        this.progressState !== state ||
+        win.closed ||
+        progress.window.closed
+      )
+        return;
+      void this.run(win, "pdf", {
+        items: [retry.item],
+        batch: true,
+        retry: { ...retry, localPDF: path },
+      }).catch((error) => Zotero.logError(error));
     };
     state.selectItem = (itemID: number) => {
       if (win.closed) return;
       win.focus?.();
       win.ZoteroPane.selectItem(itemID);
     };
-    this.enqueue(selected, source, missingOnly);
+    this.enqueue(selected, source, missingOnly, fullText?.retry);
     // Closing the progress window is cancellation while work is running.
     if (!reuse) {
       void progress.result.then(() => {
         if (state !== this.progressState) return;
         if (!state.finished) this.cancel();
+        else this.stopViewers();
         this.progressWindow = undefined;
         this.progressState = undefined;
         this.progressResult = undefined;
@@ -862,10 +1071,20 @@ export class Runtime {
     this.progressWindow.focus?.();
     const pdfCache = new PDFVersionCache(Zotero);
     const checkedPDFs = new Map<number, PDFResult>();
+    const browserMode = Zotero.Prefs?.get(TRANSFER_PREF, true);
+    if (browserMode === "default" || browserMode === "chrome") {
+      this.browser = new BrowserTransfer(Zotero, operation, browserMode, () => {
+        const row = state.tasks[state.next - 1]?.row;
+        if (row) row.pdfStatus = this.s.browserWorking;
+        progress.window.renderProgress?.();
+      });
+    }
     try {
-      let next = 0;
-      while (next < state.tasks.length && host.active()) {
-        const { item, source, row, missingOnly } = state.tasks[next++] as {
+      while (state.next < state.tasks.length && host.active()) {
+        const { item, source, row, missingOnly, retry } = state.tasks[
+          state.next++
+        ] as {
+          retry?: PDFRetry;
           missingOnly: boolean;
           item: Item;
           source: Action;
@@ -874,12 +1093,72 @@ export class Runtime {
         row.status = this.s.working;
         row.pdfStatus = "";
         let metadataConfirmed = false;
-        let metadataStatus = "";
+        let metadataStatus = retry?.metadataStatus || "";
         let articleURL: string | undefined;
-        const offerBrowser = (blocked: boolean) => {
-          if (!host.active() || !articleURL) return;
+        let paper = retry?.publication;
+        let pdfBaseline = "";
+        const offerBrowser = (
+          blocked: boolean,
+          blockedURL?: string,
+          viewerPDF?: ViewerPDF,
+        ) => {
+          if (this.browser || !host.active() || !articleURL) return;
           row.articleURL = articleURL;
+          // Only hand a stable article URL to the browser, never a challenge
+          // URL, a temporary file URL, or a publisher's signed download link.
           if (
+            retry?.viewerPDF ||
+            useExternalBrowser(
+              articleURL,
+              blockedURL,
+              viewerPDF?.url,
+              viewerPDF?.page,
+              item.getField("url"),
+            )
+          ) {
+            row.external = true;
+            if (
+              pdfBaseline &&
+              !Zotero.Items.get(item.getAttachments()).some(
+                (file: any) => file.attachmentContentType === "application/pdf",
+              )
+            ) {
+              row.canDrop = true;
+              this.retries.set(row, {
+                item,
+                row,
+                baseline: pdfBaseline,
+                missingOnly,
+                metadataStatus,
+                rowURL: articleURL,
+              });
+            }
+            return;
+          }
+          if (
+            pdfBaseline &&
+            (blocked || viewerPDF) &&
+            (!isPreprint(item) || paper)
+          ) {
+            row.canRetry = true;
+            this.retries.set(row, {
+              item,
+              row,
+              baseline: pdfBaseline,
+              rowURL: articleURL,
+              missingOnly,
+              metadataStatus,
+              publication: paper,
+              viewerPDF,
+              blockedURL: blocked ? blockedURL : undefined,
+            });
+          }
+          if (
+            !retry &&
+            (!viewerPDF ||
+              (viewerPDF.url.startsWith("https://") &&
+                new URL(viewerPDF.url).origin ===
+                  new URL(viewerPDF.page).origin)) &&
             blocked &&
             !fullText?.batch &&
             state.tasks.length === 1 &&
@@ -893,6 +1172,13 @@ export class Runtime {
         if (!progress.window.closed)
           this.cleanup(() => progress.window.renderProgress?.());
         try {
+          if (
+            retry &&
+            (item.deleted ||
+              !item.isEditable() ||
+              fingerprint(item) !== retry.baseline)
+          )
+            throw new Error(this.s.itemChanged);
           if (missingOnly && !canFindPDF(item)) {
             row.status = this.s.skipped;
             continue;
@@ -917,7 +1203,8 @@ export class Runtime {
             return result;
           };
           const updateFile = async () => {
-            articleURL = articlePage(identifiers(item));
+            pdfBaseline = fingerprint(item);
+            articleURL = retry?.rowURL || articlePage(identifiers(item));
             const pdf =
               checkedPDFs.get(item.id) ??
               (await this.updatePDF(
@@ -927,10 +1214,12 @@ export class Runtime {
                 finder,
                 source === "pdf" && preprint && ids.arXiv
                   ? async () => {
+                      if (paper) return paper;
                       const result = await discover();
                       if (result.ambiguous) throw new Error(this.s.ambiguous);
                       if (result.metadata) {
                         const record = result.metadata;
+                        paper = record;
                         articleURL =
                           articlePage(
                             identifiers({
@@ -941,6 +1230,8 @@ export class Runtime {
                       return result.metadata;
                     }
                   : undefined,
+                retry,
+                source === "pdf" && !missingOnly,
               ));
             if (!host.active()) throw new Error(this.s.cancelled);
             if (pdf === "unavailable") offerBrowser(false);
@@ -957,10 +1248,32 @@ export class Runtime {
             return pdf;
           };
           if (source === "pdf") {
+            const pdf = await updateFile();
             row.status =
-              (await updateFile()) === "added"
-                ? this.s.updated
-                : this.s.noChanges;
+              metadataStatus ||
+              (pdf === "added" ? this.s.updated : this.s.noChanges);
+            // Only a successful verified download releases earlier failures on this same host.
+            if (
+              (retry?.document || retry?.viewerPDF) &&
+              retry.blockedURL &&
+              pdf === "added"
+            ) {
+              const origin = new URL(retry.blockedURL).origin;
+              if (origin !== "https://doi.org") {
+                for (const other of this.retries.values()) {
+                  if (
+                    other.missingOnly &&
+                    other.blockedURL &&
+                    new URL(other.blockedURL).origin === origin &&
+                    !this.viewers.has(other.row)
+                  )
+                    this.enqueue([other.item], "pdf", true, {
+                      ...other,
+                      viewerPDF: undefined,
+                    });
+                }
+              }
+            }
             continue;
           }
           let metadata: Metadata | undefined;
@@ -1080,13 +1393,25 @@ export class Runtime {
           row.status =
             metadataStatus ||
             (host.active() ? this.s.failed : this.s.cancelled);
-          if (source === "pdf" || metadataStatus) {
+          if (retry?.localPDF && pdfBaseline && host.active()) {
+            row.pdfStatus = this.s.importFailed;
+            row.articleURL = retry.rowURL;
+            row.external = row.canDrop = true;
+            this.retries.set(row, { ...retry, localPDF: undefined });
+          } else if (source === "pdf" || metadataStatus) {
             const problem = classifyProblem(String(error), this.s);
             row.pdfStatus = host.active()
               ? this.s.pdfUnavailableReason.replace("{reason}", problem.message)
               : this.s.pdfCancelled;
-            if (problem.incomplete)
-              offerBrowser(problem.message === this.s.sourceBlocked);
+            if (
+              host.active() &&
+              (problem.incomplete || (error as any)?.blockedPDF)
+            )
+              offerBrowser(
+                problem.message === this.s.sourceBlocked,
+                webURL((error as any)?.blockedURL),
+                (error as any)?.blockedPDF,
+              );
           }
           row.detail += `\n${String(error)}`;
           if (host.active()) Zotero.logError(error);
@@ -1120,6 +1445,7 @@ export class Runtime {
       state.tasks = [];
       this.queued.clear();
       operation.cancel();
+      this.browser = undefined;
       this.busy = false;
       this.operation = undefined;
       this.operationWindow = undefined;

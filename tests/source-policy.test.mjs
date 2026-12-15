@@ -149,7 +149,7 @@ test("manual verification clears access blocks so the next request retries the s
     policy.acquire("https://doi.org/10.1000/article", new Operation()),
     (error) => error.status === 403 && error.cooldown,
   );
-  policy.clearAccessBlocks();
+  policy.clearAccessBlocks(["https://doi.org/10.1000/article"]);
   (await policy.acquire("https://doi.org/10.1000/article", new Operation()))();
 });
 
@@ -162,9 +162,31 @@ test("verification preserves rate limits even after a redirected challenge", asy
     xmlhttp: { getResponseHeader: () => "120" },
   });
   policy.failed(url, { blocked: true });
-  policy.clearAccessBlocks();
+  policy.clearAccessBlocks([url]);
   await assert.rejects(
     policy.acquire(url, new Operation()),
     (error) => error.status === 429 && error.cooldown,
+  );
+});
+
+test("one interactive request does not release other blocked hosts or rate limits", async () => {
+  const policy = new SourcePolicy();
+  const url = "https://publisher.test/file";
+  const other = "https://other.test/file";
+  for (const source of [url, other]) policy.failed(source, { blocked: true });
+  (await policy.acquire(url, new Operation(), true))();
+  await assert.rejects(
+    policy.acquire(url, new Operation()),
+    (e) => e.status === 403,
+  );
+  policy.clearAccessBlocks([url]);
+  await assert.rejects(
+    policy.acquire(other, new Operation()),
+    (e) => e.status === 403,
+  );
+  policy.failed(url, { status: 429 });
+  await assert.rejects(
+    policy.acquire(url, new Operation(), true),
+    (e) => e.status === 429,
   );
 });

@@ -124,6 +124,38 @@ const server = createServer((request, response) => {
     </head><body>${conference ? `<pre>@inproceedings{generic,title={${title}},author={Lu, Zhi},booktitle={Proceedings of the Unlisted Systems Meeting},year={2026},volume={7},pages={11--19}}</pre>` : ""}</body></html>`);
     return;
   }
+  if (request.url === "/verify-entry" || request.url === "/verify-direct.pdf") {
+    const next =
+      request.url === "/verify-entry" ? "/verify-ready" : "/verified-file.pdf";
+    response.writeHead(200, {
+      "Content-Type": "text/html; charset=utf-8",
+      "Cache-Control": "no-store",
+    });
+    response.end(
+      `  <!doctype html><title>安全验证</title><script>setTimeout(()=>location.href='${next}',800)</script>`,
+    );
+    return;
+  }
+  if (request.url === "/verify-ready") {
+    response.writeHead(200, {
+      "Content-Type": "text/html",
+      "Set-Cookie": "ml_paper_ready=1; Path=/; SameSite=Lax",
+    });
+    response.end(
+      '<meta name="citation_title" content="Verified viewer paper"><meta name="citation_doi" content="10.1000/viewer-test"><meta name="citation_pdf_url" content="/verified-file.pdf">',
+    );
+    return;
+  }
+  if (request.url === "/verified-file.pdf") {
+    const allowed = request.headers.cookie?.includes("ml_paper_ready=1");
+    response.writeHead(allowed ? 200 : 403, {
+      "Content-Type": allowed ? "application/pdf" : "text/html",
+    });
+    response.end(
+      allowed ? pdfFixture("Verified viewer paper") : "Access denied",
+    );
+    return;
+  }
   if (request.url === "/viewer-session") {
     // Delay so the viewer attaches its pageshow listener before the local page finishes.
     setTimeout(() => {
@@ -486,9 +518,10 @@ startup = async function(data) {
       await toggleEntry.saveTx();
 
       const menu = doc.getElementById('metadata-linter-update');
-      const actionNodes = () => [...doc.getElementById('zotero-itemmenu').children].filter(node => node.id === 'metadata-linter-update');
-      if (!menu || actionNodes().length !== 1 || doc.getElementById('metadata-linter-more') || doc.querySelectorAll('#zotero-itemmenu menuitem[id^="metadata-linter-"]').length !== 1 || actionNodes().some(node => node.localName !== 'menuitem' || !node.getAttribute('image')?.endsWith('.svg'))) throw new Error('Expected one Metadata Fixer action');
-      if (menu.getAttribute('label') !== strings.update || menu.getAttribute('tooltiptext') !== strings.updateHelp) throw new Error('Update action label or tip is incorrect');
+      const pdfMenu = doc.getElementById('metadata-linter-pdf');
+      const actionNodes = () => [...doc.querySelectorAll('#zotero-itemmenu menuitem[id^="metadata-linter-"]')];
+      if (!menu || !pdfMenu || actionNodes().length !== 2 || doc.getElementById('metadata-linter-more') || actionNodes().some(node => !node.getAttribute('image')?.endsWith('.svg'))) throw new Error('Expected metadata and PDF actions');
+      if (menu.getAttribute('label') !== strings.update || menu.getAttribute('tooltiptext') !== strings.updateHelp || pdfMenu.getAttribute('label') !== strings.updatePDF || pdfMenu.getAttribute('tooltiptext') !== strings.updatePDFHelp) throw new Error('Action label or tip is incorrect');
       result.menu = {labels:actionNodes().map(node => node.getAttribute('label'))};
       await win.ZoteroPane.selectItem(toggleEntry.id);
       await win.ZoteroPane.buildItemContextMenu();
@@ -496,12 +529,14 @@ startup = async function(data) {
       const menuActions = [];
       MLRuntime.run = async (_win, mode) => {menuActions.push(mode);};
       try {
-        if (doc.getElementById('metadata-linter-default') || doc.getElementById('metadata-linter-fill') || doc.getElementById('metadata-linter-fix') || doc.getElementById('metadata-linter-pdf')) throw new Error('Duplicate or obsolete plugin entry');
+        if (doc.getElementById('metadata-linter-default') || doc.getElementById('metadata-linter-fill') || doc.getElementById('metadata-linter-fix')) throw new Error('Duplicate or obsolete plugin entry');
         const listenerService = Cc['@mozilla.org/eventlistenerservice;1'].getService(Ci.nsIEventListenerService);
-        const listeners = listenerService.getListenerInfoFor(menu).filter(info => info.type === 'command');
-        if (listeners.length !== 1) throw new Error('Expected one command handler on ' + menu.id);
-        listeners[0].listenerObject.call(menu, new win.Event('command'));
-        if (JSON.stringify(menuActions) !== JSON.stringify(['update'])) throw new Error('Update action routing failed: ' + JSON.stringify({actions:menuActions,menu:menu.outerHTML}));
+        for (const action of [menu, pdfMenu]) {
+          const listeners = listenerService.getListenerInfoFor(action).filter(info => info.type === 'command');
+          if (listeners.length !== 1) throw new Error('Expected one command handler on ' + action.id);
+          listeners[0].listenerObject.call(action, new win.Event('command'));
+        }
+        if (JSON.stringify(menuActions) !== JSON.stringify(['update','pdf'])) throw new Error('Action routing failed: ' + JSON.stringify(menuActions));
         result.menuActions = menuActions;
       } finally { MLRuntime.run = savedMenuRun; }
 
@@ -512,7 +547,7 @@ startup = async function(data) {
       await win.ZoteroPane.selectItem(item.id);
       await win.ZoteroPane.buildItemContextMenu();
       doc.getElementById('zotero-itemmenu').dispatchEvent(new win.Event('popupshowing'));
-      if (menu.disabled || menu.hidden) throw new Error('Update action is unavailable for a paper');
+      if (menu.disabled || menu.hidden || !pdfMenu.disabled) throw new Error('Only metadata should be enabled without a PDF source');
       const originalOpen = MLRuntime.open.bind(MLRuntime);
       let progressState;
       MLRuntime.open = (owner, state) => {
@@ -1086,6 +1121,14 @@ startup = async function(data) {
       await pdfItem.saveTx();
       const findSetting = settings.document.getElementById('ml-find-full-text');
       const browserSetting = settings.document.getElementById('ml-open-blocked');
+      const transferSetting = settings.document.getElementById('ml-browser-pdf');
+      if (transferSetting.value !== 'off') throw new Error('Browser transfer should require the companion extension');
+      for (const mode of ['default','off']) {
+        transferSetting.value=mode;
+        transferSetting.dispatchEvent(new settings.Event('command'));
+        if(Zotero.Prefs.get('extensions.zotero.metadata-linter.browserPDF',true)!==mode) throw new Error('Browser transfer mode was not saved');
+      }
+      result.browserPreference=true;
       if (!findSetting.checked || browserSetting.checked) throw new Error('Unexpected full text defaults');
       const findCommand = doc.querySelector('#zotero-itemmenu .zotero-menuitem-find-file');
       const originalFind = win.ZoteroPane.findFilesForSelectedItems;
@@ -1098,7 +1141,7 @@ startup = async function(data) {
         const opened = [];
         let nativeCalls = 0;
         Zotero.launchURL = () => { throw new Error('Must open article in Zotero'); };
-        Zotero.openInViewer = (url, options) => { if (!options?.allowJavaScript) throw new Error('Viewer requires JavaScript'); opened.push(url); return { focus(){} }; };
+        Zotero.openInViewer = (url, options) => { if (!options?.allowJavaScript) throw new Error('Viewer requires JavaScript'); opened.push(url); return { focus(){}, addEventListener(){}, removeEventListener(){}, closed:true }; };
         win.ZoteroPane.findFilesForSelectedItems = () => {nativeCalls++};
         Zotero.Utilities.Internal.getOpenAccessPDFURLs = async () => [];
         MLRuntime.request = async () => { throw new Error('HTTP 403'); };
@@ -1165,6 +1208,57 @@ startup = async function(data) {
         Zotero.Attachments.addAvailableFiles = originalNativeFiles;
         MLRuntime.request = beforeFullTextRequest;
       }
+      const entryURL = ${JSON.stringify(slowURL.replace("/pending", "/verify-entry"))};
+      let articleViewer;
+      try {
+        Zotero.Utilities.Internal.getOpenAccessPDFURLs = async () => [];
+        for (const direct of [false, true]) {
+          const paper = new Zotero.Item('journalArticle');
+          paper.setField('title','Verified viewer paper');
+          paper.setField('DOI','10.1000/viewer-test');
+          await paper.saveTx();
+          MLRuntime.sourcePolicy.clear();
+          if (direct) {
+            Zotero.openInViewer = originalOpenViewer;
+            const markup = '<meta name="citation_title" content="Verified viewer paper"><meta name="citation_doi" content="10.1000/viewer-test"><meta name="citation_pdf_url" content="/verify-direct.pdf">';
+            MLRuntime.request = async () => Zotero.HTTP.wrapDocument(new win.DOMParser().parseFromString(markup,'text/html'),entryURL);
+          } else {
+            MLRuntime.request = async () => { throw Object.assign(new Error("HTTP 403"), {status:403,xmlhttp:{responseURL:entryURL}}); };
+            Zotero.openInViewer = (_, options) => articleViewer = originalOpenViewer.call(Zotero, entryURL, options);
+          }
+          await MLRuntime.run(win,'pdf',{items:[paper],batch:true});
+          const row = MLRuntime.progressState.rows.at(-1);
+          if (!row.canRetry || paper.getAttachments().length) throw new Error('Challenge mistaken for PDF: '+JSON.stringify(row));
+          const button = await wait(() => MLRuntime.progressWindow?.document.querySelector('.open-article'));
+          button.click();
+          if (!direct) {
+            let launched;
+            Zotero.launchURL = url => { launched = url; };
+            const external = await wait(() => [...MLRuntime.progressWindow.document.querySelectorAll('.open-article')].find(node => node.textContent === strings.openBrowser));
+            if (launched) throw new Error('Unexpected external launch');
+            external.click();
+            Zotero.launchURL = originalLaunch;
+            if (launched !== row.articleURL) throw new Error('Missing browser fallback');
+          }
+          try {
+            await wait(() => !MLRuntime.busy && paper.getAttachments().length);
+          } catch {
+            throw new Error('Verification failed: '+JSON.stringify({direct,row,busy:MLRuntime.busy,viewers:MLRuntime.viewers.size}));
+          }
+          if (MLRuntime.progressState.rows.length !== 1 || MLRuntime.progressState.rows[0] !== row || row.status !== strings.updated || MLRuntime.viewers.size || !await (await paper.getBestAttachment()).fileExists()) throw new Error("Verification did not update original row: "+JSON.stringify(row));
+          articleViewer?.close();
+          MLRuntime.progressWindow.close();
+          await wait(() => !MLRuntime.progressWindow);
+        }
+        result.fullText.verifiedArticle = result.fullText.verifiedFile = true;
+      } finally {
+        articleViewer?.close();
+        Zotero.launchURL = originalLaunch;
+        Zotero.openInViewer = originalOpenViewer;
+        Zotero.Utilities.Internal.getOpenAccessPDFURLs = originalOA;
+        MLRuntime.request = beforeFullTextRequest;
+        MLRuntime.sourcePolicy.clear();
+      }
       const oldPDFPath = ${JSON.stringify(join(root, "old.pdf"))};
       await IOUtils.writeUTF8(oldPDFPath, ${JSON.stringify(pdfFixture("Original PDF"))});
       const oldPDF = await Zotero.Attachments.importFromFile({file:oldPDFPath,parentItemID:pdfItem.id,contentType:'application/pdf'});
@@ -1193,7 +1287,18 @@ startup = async function(data) {
         if (pdfRequests !== 0) throw new Error('Annotated PDF triggered a network request');
         for (const window of [...MLRuntime.dialogs]) window.close();
         await annotation.eraseTx();
-        await MLRuntime.run(win, 'pdf');
+        const metadataBeforePDF = JSON.stringify(pdfItem.toJSON());
+        await win.ZoteroPane.buildItemContextMenu();
+        doc.getElementById('zotero-itemmenu').dispatchEvent(new win.Event('popupshowing'));
+        if (pdfMenu.disabled || pdfMenu.hidden) throw new Error('Update PDF unavailable for existing attachment');
+        const previousPDFRow = MLRuntime.progressState?.rows.at(-1);
+        pdfMenu.doCommand();
+        await wait(() => {
+          const row = MLRuntime.progressState?.rows.at(-1);
+          return !MLRuntime.busy && row !== previousPDFRow && row?.action === strings.updatePDF;
+        });
+        if (JSON.stringify(pdfItem.toJSON()) !== metadataBeforePDF) throw new Error('Update PDF changed parent metadata');
+        result.pdfMenu = true;
         if (MLRuntime.progressState.rows.at(-1).pdfStatus !== strings.pdfUpdated || pdfItem.getAttachments().length !== 2) throw new Error('PDF-only update failed: ' + JSON.stringify(MLRuntime.progressState.rows.at(-1)));
         for (const window of [...MLRuntime.dialogs]) window.close();
         await MLRuntime.run(win, 'pdf');
@@ -1269,6 +1374,45 @@ startup = async function(data) {
         result.pdfUpdate = {added:true,unchangedBodySkipped:true,annotatedPDFSkipped:true,unannotatedPDFTrashed:true,supplementPreserved:true,cancelled:true,replacementRollback:true};
       } finally {
         MLRuntime.request = pdfRequest;
+      }
+      // An embedded ScienceDirect challenge may loop even after a user confirms.
+      // Exercise the menu, the external handoff and a real local PDF drop.
+      const beforeBlockedRequest = MLRuntime.request;
+      try {
+        const blockedPaper = new Zotero.Item('journalArticle');
+        blockedPaper.setField('title','Exact recovery of tensors with arbitrarily located corruptions through convolution principal component pursuit');
+        blockedPaper.setField('DOI','10.1016/j.sigpro.2026.110687');
+        await blockedPaper.saveTx();
+        const launches = [];
+        let viewerCalls = 0;
+        Zotero.openInViewer = () => { viewerCalls++; throw new Error("Looping viewer"); };
+        Zotero.launchURL = url => launches.push(url);
+        Zotero.Utilities.Internal.getOpenAccessPDFURLs = async () => [];
+        MLRuntime.request = async () => {throw Object.assign(new Error("HTTP 403"),{status:403});};
+        await MLRuntime.run(win,'pdf',{items:[blockedPaper],batch:true});
+        const dialog = MLRuntime.progressWindow;
+        const row = MLRuntime.progressState.rows.at(-1);
+        const open = await wait(() => [...dialog.document.querySelectorAll('.open-article')].find(node=>node.textContent===strings.openBrowser));
+        if (launches.length || viewerCalls || !row.canDrop) throw new Error('Unexpected ScienceDirect handoff: '+JSON.stringify(row));
+        open.click();
+        if (launches.length !== 1 || launches[0] !== 'https://doi.org/'+blockedPaper.getField('DOI') || viewerCalls) throw new Error('Expected browser handoff');
+        const transfer = new dialog.DataTransfer();
+        transfer.mozSetDataAt("application/x-moz-file",Zotero.File.pathToFile(oldPDFPath),0);
+        const target = dialog.document.querySelector('.open-article').closest('.row');
+        target.dispatchEvent(new dialog.DragEvent('dragover',{dataTransfer:transfer,bubbles:true,cancelable:true}));
+        if (!target.classList.contains('pdf-drop')) throw new Error('Local PDF drop was not available: '+JSON.stringify({types:[...transfer.types],handler:!!target.ondragover,classes:target.className}));
+        target.dispatchEvent(new dialog.DragEvent('drop',{dataTransfer:transfer,bubbles:true,cancelable:true}));
+        await wait(() => !MLRuntime.busy);
+        const [attachment] = Zotero.Items.get(blockedPaper.getAttachments());
+        if (row.pdfStatus !== strings.pdfUpdated || row.canDrop || !attachment || await attachment.attachmentHash !== originalPDFHash || !await IOUtils.exists(oldPDFPath) || viewerCalls) throw new Error('Browser PDF import failed: '+JSON.stringify(row));
+        result.scienceDirectBrowser = {viewerCalls,launches:launches.length,drop:true};
+        dialog.close();
+        await wait(() => !MLRuntime.progressWindow);
+      } finally {
+        MLRuntime.request = beforeBlockedRequest;
+        Zotero.openInViewer = originalOpenViewer;
+        Zotero.launchURL = originalLaunch;
+        Zotero.Utilities.Internal.getOpenAccessPDFURLs = originalOA;
       }
       const scienceDirectRequest = MLRuntime.request;
       const nativeFileResolver = Zotero.Utilities.Internal.getFileFromDocument;
@@ -1468,8 +1612,7 @@ startup = async function(data) {
       await doiRepair.reload(null, true);
       if (doiRepair.getField('date') !== '2021' || doiRepair.getField('pages') !== '6941-6952' || doiRepair.getCreators()[0].lastName !== 'Min' || doiRepair.getField('extra') !== beforeExtra) throw new Error('Update did not apply full metadata while preserving user fields');
       if (settings.document.getElementById('ml-default-action') || MLRuntime.defaultAction) throw new Error('Obsolete default action control remained');
-      if (actionNodes()[0].id !== 'metadata-linter-update') throw new Error('Update action is not the only plugin entry');
-      result.updateOnly = true;
+      if (actionNodes()[0] !== menu || actionNodes()[1] !== pdfMenu) throw new Error('Plugin actions reordered');
 
       const dmlnet = new Zotero.Item('journalArticle');
       const dmlTitle = 'DMLNet: Differential Saliency with Multi-Domain Learning Network for Moving Infrared Small Target Detection';
@@ -1567,7 +1710,7 @@ startup = async function(data) {
       await pending;
       result.shutdown = {elapsedMs:Date.now()-exitStart,busy:exitingRuntime.busy,runtimeReleased:MLRuntime === null,chromeReleased:MLChrome === null};
       if (result.shutdown.elapsedMs > 2000 || result.shutdown.busy || !result.shutdown.runtimeReleased || !result.shutdown.chromeReleased) throw new Error('Shutdown waited for remote work or left resources alive');
-      if (doc.getElementById('metadata-linter-actions') || Zotero.MetadataLinter || Zotero.PreferencePanes.pluginPanes.some(pane => pane.id === 'metadata-linter-preferences')) throw new Error('Shutdown left plugin UI registered');
+      if (actionNodes().length || doc.getElementById('metadata-linter-actions') || Zotero.MetadataLinter || Zotero.PreferencePanes.pluginPanes.some(pane => pane.id === 'metadata-linter-preferences')) throw new Error('Shutdown left plugin UI registered');
       if (Zotero.ItemTreeManager.getCustomColumns().some(col => col.pluginID === 'metadata-linter@lzcn')) throw new Error('Shutdown left publication column');
       if (view._renderCell !== MLHostNativeRenderer) throw new Error('Shutdown did not restore native renderer');
       await new Promise(resolve => setTimeout(resolve, 200));
@@ -1575,7 +1718,7 @@ startup = async function(data) {
       await wait(() => doc.getElementById('metadata-linter-actions') && Zotero.PreferencePanes.pluginPanes.some(pane => pane.id === 'metadata-linter-preferences'));
       if (Zotero.ItemTreeManager.getCustomColumns().some(col => col.pluginID === 'metadata-linter@lzcn') || await renderPublication(toggleEntry) !== 'TMC') throw new Error('Restart did not decorate the single native Publication');
       result.restart = {menus:doc.querySelectorAll('#metadata-linter-actions').length};
-      if (result.restart.menus !== 1 || !MLRuntime) throw new Error('Restart did not restore exactly one plugin entry');
+      if (result.restart.menus !== 1 || actionNodes().length !== 2 || !MLRuntime) throw new Error('Restart did not restore both actions exactly once');
       shutdown();
       result.ok = true;
     } catch(error) { result.error = String(error) + '\\n' + error.stack; }

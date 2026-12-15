@@ -17,7 +17,10 @@ let sized = false;
 let renderFrame = null;
 let disposed = false;
 const statusText = (entry) =>
-  entry.pdfStatus && entry.status === s.updated && entry.action !== s.fullText
+  entry.pdfStatus &&
+  entry.status === s.updated &&
+  entry.action !== s.fullText &&
+  entry.action !== s.updatePDF
     ? [entry.status, entry.pdfStatus].join(" · ")
     : entry.pdfStatus || entry.status || "";
 function done() {
@@ -162,6 +165,29 @@ root.render(
       row.replaceChildren();
       row.className = "row";
       row.classList.toggle("selected", selection.isSelected(index));
+      // VirtualizedTable reuses rows when scrolling and sorting.
+      row.ondragover = row.ondragleave = row.ondrop = null;
+      if (entry.canDrop && data.dropPDF) {
+        row.ondragover = (event) => {
+          if (!event.dataTransfer.types.includes("application/x-moz-file"))
+            return;
+          event.preventDefault();
+          event.dataTransfer.dropEffect = "copy";
+          row.classList.add("pdf-drop");
+        };
+        row.ondragleave = () => row.classList.remove("pdf-drop");
+        row.ondrop = (event) => {
+          event.preventDefault();
+          event.stopPropagation();
+          row.classList.remove("pdf-drop");
+          if (!event.dataTransfer.types.includes("application/x-moz-file"))
+            return;
+          const { dataType, data: files } =
+            Zotero.DragDrop.getDataFromDataTransfer(event.dataTransfer);
+          if (dataType === "application/x-moz-file" && files.length === 1)
+            data.dropPDF(entry, files[0].path);
+        };
+      }
       const selectable = entry.itemID != null && Boolean(data.selectItem);
       row.classList.toggle("selectable", selectable);
       row.onclick = selectable
@@ -203,7 +229,11 @@ root.render(
             const open = document.createElement("button");
             open.className = "open-article";
             open.type = "button";
-            open.textContent = s.openArticle;
+            open.textContent = entry.external
+              ? s.openBrowser
+              : entry.canRetry
+                ? s.verifyRetry
+                : s.openArticle;
             open.title = entry.articleURL;
             open.addEventListener("click", (event) => {
               event.stopPropagation();
@@ -211,7 +241,11 @@ root.render(
             });
             const label = document.createElement("span");
             label.className = "cell-text";
-            label.textContent = text;
+            label.textContent = entry.verifying
+              ? s.verifying
+              : entry.canDrop && entry.pdfStatus !== s.importFailed
+                ? s.dropPDF
+                : text;
             cell.classList.add("article-status");
             cell.replaceChildren(label, open);
           }

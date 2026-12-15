@@ -7,6 +7,16 @@
   <vbox class="main-section">
     <checkbox native="true" id="ml-find-full-text" />
     <checkbox native="true" id="ml-open-blocked" />
+    <hbox class="preference-row" align="center">
+      <label id="ml-browser-label" control="ml-browser-pdf" />
+      <menulist native="true" id="ml-browser-pdf">
+        <menupopup>
+          <menuitem id="ml-browser-off" value="off" />
+          <menuitem id="ml-browser-default" value="default" />
+          <menuitem id="ml-browser-chrome" value="chrome" />
+        </menupopup>
+      </menulist>
+    </hbox>
     <checkbox native="true" id="ml-title-math" />
     <checkbox native="true" id="ml-replace-publication" />
     <hbox class="preference-row" align="center">

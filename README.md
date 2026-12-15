@@ -10,22 +10,32 @@ Find published versions and repair metadata in the original Zotero item.
 
 Requires Zotero 10. Download the XPI from [Releases](https://github.com/lzcn/zotero-metadata-fixer/releases/latest) and install it through **Tools → Plugins → Install Plugin From File**.
 
-Right-click selected items to run **Update Metadata**. While it runs, you can queue more items; each item runs once per batch, in the order added. The results window shows the outcome for each row. Hover for details, or click a row to select its item. Cancel or close the window to stop pending work.
+Right-click one or more papers and choose **Update Metadata** or **Update PDF**. While it runs, you can queue more items; each item runs once per batch, in the order added. The results window shows the outcome for each row. Hover for details, or click a row to select its item. Cancel or close the window to stop pending work.
 
 **Update Metadata** reads the current identifiers and metadata. For an arXiv preprint it first checks for a verified published version; when one is found, the original item is upgraded in place and its bibliographic fields are rewritten from the formal record. Otherwise it retrieves the authoritative record for the current identifier or title and rewrites the bibliographic fields from a verified match. Existing fields may be overwritten; missing source values do not erase user fields. Unverified or conflicting matches leave the item unchanged.
 
 It also looks for missing PDFs on verified articles and checks for a newer PDF, including on published records that retain the arXiv ID. A failed publisher download leaves the existing PDF intact. A metadata update is kept if the PDF step fails.
 
+**Update PDF** downloads missing PDFs and checks existing files for updates immediately. It preserves the item type and metadata. For arXiv papers, it looks for a verified published version first, then checks the latest preprint if none is found.
+
 **Find Full Text** in the item context menu only fills missing files. The plugin tries the publisher first. For a missing PDF with a DOI, it then asks Zotero for open copies, preferring the published version over an accepted manuscript. In mixed selections, only unsupported items such as PMCID-only records go to Zotero. Its progress window may appear alongside the plugin’s results.
 
-If a site requires verification or sign-in, click **Open in Zotero** in the results, or enable automatic opening for single-item updates. Complete verification in the Zotero window; its cookies stay in Zotero and are reused by later metadata and PDF requests. If a site does not work in the Zotero viewer, use your usual browser and drag the downloaded PDF onto the parent item. The plugin does not read browser cookies or import files from your Downloads folder. Batch runs never open windows automatically.
+**Automatic browser fallback** is optional. Install the companion once. In Chrome, unzip `dist/metadata-fixer-browser.zip`, enable Developer mode in `chrome://extensions` and choose **Load unpacked** for that folder. In Zotero settings, open **Metadata Fixer** and select **Google Chrome** (macOS) or **Default browser** under **Browser PDF fallback**. Choose the browser with the extension and your institutional access. The setting defaults to **Off**.
+
+When regular retrieval fails, **Update Metadata**, **Update PDF** and **Find Full Text** can use the browser session. The extension looks for standard PDF links on HTTPS article pages, including links through publisher viewers. It checks the article identity with Zotero before sending the PDF (up to 100 MiB) directly to the pending item. The extension never exports cookies or scans your Downloads folder.
+
+For ScienceDirect, the browser saves the verified article under its publisher filename in the system Downloads folder. Metadata Fixer checks that exact file and its embedded DOI before copying it to Zotero. A previously downloaded copy can fill a missing PDF only. The original download is kept. For unattended operation Chrome must save to the system Downloads folder without asking for a location.
+
+New sites may require initial permission. Automatic mode skips articles that remain behind a login or verification page. It does not open a manual retry window. Cancel the batch in Zotero or skip a paper in the transfer tab.
+
+Without the extension, click **Verify & retry** where available to use Zotero’s session. ScienceDirect uses **Open in browser** to avoid repeated prompts in Zotero. If automatic retrieval fails and the item has no PDF, drag a single downloaded PDF onto its result row. The original file is kept.
 
 Zotero annotations prevent PDF updates. Metadata can still be saved. **Annotations embedded in the file by external editors are no longer checked.** They may remain only in the old main PDF, which moves to Trash after a validated replacement. Notes, collections, tags, relations and supplementary files are preserved. Editing an item during retrieval stops its update.
 
 ## Settings
 
 - Use Metadata Fixer for Find Full Text (on by default). Turn it off to restore Zotero's command.
-- Optionally open the article in Zotero when a single download is blocked (off by default). Automatic opening is limited to DOI links and recognized HTTPS publication pages.
+- Optionally open the article in Zotero when a single download is blocked (off by default). Automatic opening is limited to DOI links and recognized HTTPS publication pages. This option does not open ScienceDirect in Zotero.
 - Render LaTeX in the Title column (on by default). For example, `$\ell_1$` appears as ℓ₁. The column also supports `$$...$$`, `\(...\)` and `\[...\]`. Unrecognized formulas stay as typed. Editing, search and citations use the original title.
 - Choose original, standard or short proceedings titles.
 - Show publication abbreviations in Zotero's native column. Disable Zotero Style's Publication Column to avoid conflicts.

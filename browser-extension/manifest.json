@@ -1,0 +1,37 @@
+{
+  "manifest_version": 3,
+  "name": "Metadata Fixer for Zotero",
+  "version": "0.1.0",
+  "description": "Send a verified article PDF to the requesting Zotero item.",
+  "permissions": ["scripting", "tabs"],
+  "host_permissions": [
+    "http://127.0.0.1/*",
+    "https://*.sciencedirect.com/*",
+    "https://*.sciencedirectassets.com/*",
+    "https://ieeexplore.ieee.org/*",
+    "https://dl.acm.org/*",
+    "https://link.springer.com/*",
+    "https://www.nature.com/*",
+    "https://onlinelibrary.wiley.com/*",
+    "https://www.tandfonline.com/*",
+    "https://journals.sagepub.com/*",
+    "https://academic.oup.com/*",
+    "https://pubs.acs.org/*",
+    "https://journals.aps.org/*",
+    "https://www.mdpi.com/*",
+    "https://openaccess.thecvf.com/*",
+    "https://radars.ac.cn/*"
+  ],
+  "optional_host_permissions": ["https://*/*"],
+  "background": { "service_worker": "background.js" },
+  "content_scripts": [
+    {
+      "matches": ["http://127.0.0.1/metadata-fixer/start*"],
+      "js": ["start.js"],
+      "run_at": "document_start"
+    }
+  ],
+  "content_security_policy": {
+    "extension_pages": "script-src 'self'; object-src 'none'; frame-src 'none'; img-src 'self'; base-uri 'none'"
+  }
+}

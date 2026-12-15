@@ -4,7 +4,11 @@ import { readFile } from "node:fs/promises";
 import { runInNewContext } from "node:vm";
 import { FakeItem, hostFor, published } from "./helpers.mjs";
 
-globalThis.Zotero = { locale: "en-US", logError() {} };
+globalThis.Zotero = {
+  locale: "en-US",
+  Libraries: { get: () => ({ filesEditable: true }) },
+  logError() {},
+};
 globalThis.MLRootURI = "file:///test/";
 const { Runtime } = await import("../.tests-build/runtime.js");
 const { CONFERENCE_SETTINGS_PREF, DEFAULT_CONFERENCE_RULES } = await import(
@@ -408,6 +412,11 @@ test("preferences keep public settings separate from internal conference rules",
   const saved = [];
   const ids = [
     "ml-find-full-text",
+    "ml-browser-label",
+    "ml-browser-pdf",
+    "ml-browser-off",
+    "ml-browser-default",
+    "ml-browser-chrome",
     "ml-open-blocked",
     "ml-publication-style",
     "ml-title-math",
@@ -597,7 +606,7 @@ test("menu injection and removal are idempotent and stop removes all windows", (
   const win = { document: doc };
   runtime.inject(win);
   runtime.inject(win);
-  assert.equal(popup.children.length, 2);
+  assert.equal(popup.children.length, 3);
   assert.equal(popup.children[0].tagName, "menuseparator");
   assert.equal(popup.children[1].tagName, "menuitem");
   assert.equal(popup.children[1].id, "metadata-linter-update");
@@ -607,6 +616,23 @@ test("menu injection and removal are idempotent and stop removes all windows", (
     popup.children[1].attributes.image,
     "chrome://zotero/skin/16/universal/refresh.svg",
   );
+  const pdf = popup.children[2];
+  assert.equal(pdf.id, "metadata-linter-pdf");
+  assert.equal(pdf.attributes.label, runtime.s.updatePDF);
+  assert.equal(pdf.attributes.tooltiptext, runtime.s.updatePDFHelp);
+  const paper = new FakeItem();
+  win.ZoteroPane = { getSelectedItems: () => [paper] };
+  const show = () => [...popup.listeners][0]({ target: popup });
+  show();
+  assert.equal(pdf.disabled, false);
+  runtime.queued.set("pdf", new Set([paper.id]));
+  show();
+  assert.equal(pdf.disabled, true);
+  assert.equal(popup.children[1].disabled, false);
+  runtime.queued.clear();
+  paper.data.archiveID = paper.data.url = "";
+  show();
+  assert.equal(pdf.disabled, true);
   assert.equal(popup.listeners.size, 1);
   runtime.stop();
   runtime.stop();
@@ -2028,7 +2054,7 @@ test("Update Metadata refreshes arXiv metadata when no publication is found and 
   assert.equal(state.progress.rows[0].pdfStatus, "PDF: Access blocked");
 });
 
-test("Find Full Text action leaves item metadata untouched", async () => {
+test("Update PDF leaves item metadata untouched", async () => {
   const item = new FakeItem();
   const { runtime, win, state } = runFixture(item);
   const before = item.toJSON();
@@ -2043,11 +2069,13 @@ test("Find Full Text action leaves item metadata untouched", async () => {
     },
   };
   let calls = 0;
-  runtime.updatePDF = async () => {
+  runtime.updatePDF = async (...args) => {
+    assert.equal(args.at(-1), true);
     calls++;
     return "added";
   };
   await runtime.run(win, "pdf");
+  assert.equal(state.progress.rows[0].action, "Update PDF");
   assert.equal(calls, 1);
   assert.equal(item.saved, 0);
   assert.deepEqual(item.toJSON(), before);
@@ -2102,11 +2130,11 @@ test("Zotero viewer handoff opens one trusted article on request, never a whole 
       const clearsBefore = clears;
       state.progress.openArticle(row);
       assert.equal(opened.at(-1), row.articleURL);
-      assert.equal(clears, clearsBefore + 1);
+      assert.equal(clears, clearsBefore);
       const before = opened.length;
       state.progress.openArticle({ articleURL: "javascript:alert(1)" });
       assert.equal(opened.length, before);
-      assert.equal(clears, clearsBefore + 1);
+      assert.equal(clears, clearsBefore);
     }
   } finally {
     globalThis.Zotero = original;
@@ -2137,6 +2165,148 @@ test("verified metadata triggers full text search only when available on ordinar
       };
       await runtime.run(win, "update");
       assert.equal(checks, Number(missing));
+    }
+  } finally {
+    globalThis.Zotero = original;
+  }
+});
+
+test("one verified file retries earlier failures on the same site once and preserves result rows", async () => {
+  const original = globalThis.Zotero;
+  try {
+    globalThis.Zotero = {
+      ...original,
+      Attachments: { canFindFileForItem: () => true },
+      BrowserRequest: { downloadPDFViaViewer: () => {} },
+    };
+    const items = Array.from({ length: 4 }, (_, i) => {
+      const item = new FakeItem();
+      item.id = i + 1;
+      Object.assign(item.data, published, {
+        archiveID: "",
+        DOI: published.DOI + i,
+      });
+      return item;
+    });
+    const { runtime, win, state } = runFixture(items[0]);
+    const calls = [];
+    runtime.updatePDF = async (
+      item,
+      operation,
+      cache,
+      finder,
+      publication,
+      retry,
+    ) => {
+      calls.push(item.id);
+      if (retry) return "added";
+      const page =
+        item.id === 3
+          ? "https://other.test/article"
+          : "https://publisher.test/article";
+      const url = page + "/" + item.id + ".pdf";
+      throw Object.assign(new Error("HTTP 403"), {
+        blockedURL: url,
+        blockedPDF: { page, url },
+      });
+    };
+    await runtime.run(win, "pdf", { items, batch: true });
+    const rows = [...state.progress.rows];
+    assert.equal(rows[0].action, "Find Full Text");
+    items[3].data.title = "Changed while waiting";
+    state.progress.openArticle(rows[1]);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(calls, [1, 2, 3, 4, 2, 1]);
+    assert.equal(state.progress.rows.length, 4);
+    assert.equal(rows[0].pdfStatus, "PDF updated");
+    assert.equal(rows[1].pdfStatus, "PDF updated");
+    assert.equal(rows[2].pdfStatus, "PDF: Access blocked");
+    assert.match(rows[3].pdfStatus, /Item changed/);
+    assert.equal(runtime.retries.size, 1);
+  } finally {
+    globalThis.Zotero = original;
+  }
+});
+
+test("blocked ScienceDirect articles go straight to the external browser on click, never to another challenge", async () => {
+  const original = globalThis.Zotero;
+  try {
+    for (const [doi, blockedURL, viewerPDF] of [
+      ["10.1016/j.sigpro.2026.110687"],
+      ["10.1000/article", "https://linkinghub.elsevier.com/retrieve/pii/S123"],
+      [
+        "10.1000/article",
+        "https://www.sciencedirect.com/science/article/pii/S123?challenge=abc",
+      ],
+      [
+        "10.1000/article",
+        undefined,
+        {
+          page: "https://publisher.example/paper",
+          url: "https://pdf.sciencedirectassets.com/file.pdf?token=abc",
+        },
+      ],
+    ]) {
+      const launched = [];
+      const item = new FakeItem();
+      Object.assign(item.data, published, { DOI: doi });
+      item.getAttachments = () => [];
+      globalThis.Zotero = {
+        ...original,
+        Prefs: { get: (key) => key.endsWith(".openBlocked") },
+        Items: { get: () => [] },
+        launchURL: (url) => launched.push(url),
+        openInViewer: () => assert.fail("Unexpected viewer"),
+      };
+      const { runtime, state, win } = runFixture(item);
+      runtime.updatePDF = async () => {
+        throw Object.assign(new Error("HTTP 403"), {
+          blockedURL,
+          blockedPDF: viewerPDF,
+        });
+      };
+      await runtime.run(win, "pdf");
+      const row = state.progress.rows[0];
+      assert.ok(row.external && row.canDrop && !row.canRetry);
+      assert.deepEqual(launched, []);
+      state.progress.openArticle(row);
+      assert.deepEqual(launched, ["https://doi.org/" + doi]);
+      runtime.cancel();
+      assert.equal(row.canDrop, false);
+    }
+  } finally {
+    globalThis.Zotero = original;
+  }
+});
+
+test("automatic browser downloads leave no manual open or verification action on failure", async () => {
+  const original = globalThis.Zotero;
+  try {
+    for (const DOI of ["10.1016/j.trc.2025.105083", "10.1000/test"]) {
+      const item = new FakeItem();
+      Object.assign(item.data, published, { DOI });
+      item.getAttachments = () => [];
+      globalThis.Zotero = {
+        ...original,
+        Prefs: {
+          get: (key) =>
+            key.endsWith(".browserPDF")
+              ? "chrome"
+              : key.endsWith(".openBlocked"),
+        },
+        Items: { get: () => [] },
+        launchURL: () => assert.fail("Unexpected manual action"),
+        openInViewer: () => assert.fail("Unexpected viewer"),
+      };
+      const { runtime, state, win } = runFixture(item);
+      runtime.updatePDF = async () => {
+        throw new Error("HTTP 403");
+      };
+      await runtime.run(win, "pdf");
+      const row = state.progress.rows[0];
+      assert.equal(row.pdfStatus, "PDF: Access blocked");
+      assert.ok(!row.articleURL && !row.canRetry && !row.canDrop);
+      assert.equal(runtime.retries.size, 0);
     }
   } finally {
     globalThis.Zotero = original;
