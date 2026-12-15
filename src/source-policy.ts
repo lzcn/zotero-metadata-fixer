@@ -113,12 +113,13 @@ export class SourcePolicy {
   }
 
   failed(url: string, error: any): void {
-    const status = error?.blocked
-      ? 403
-      : Number(error?.status || error?.xmlhttp?.status);
+    const httpStatus = Number(error?.status || error?.xmlhttp?.status);
+    const status = error?.blocked && httpStatus !== 429 ? 403 : httpStatus;
     if (![403, 429].includes(status) || error?.cooldown) return;
     const key = sourceKey(new URL(url));
-    const failures = (this.cooldowns.get(key)?.failures || 0) + 1;
+    const previous = this.cooldowns.get(key);
+    if (previous?.status === 429 && previous.until > Date.now()) return;
+    const failures = (previous?.failures || 0) + 1;
     let header: string | undefined;
     try {
       header = error.xmlhttp?.getResponseHeader("Retry-After");
@@ -145,8 +146,10 @@ export class SourcePolicy {
     });
   }
 
-  clearCooldowns(): void {
-    this.cooldowns.clear();
+  clearAccessBlocks(): void {
+    // DOI redirects and PDF hosts can differ from the verification URL.
+    for (const [key, entry] of this.cooldowns)
+      if (entry.status === 403) this.cooldowns.delete(key);
   }
 
   clear(): void {

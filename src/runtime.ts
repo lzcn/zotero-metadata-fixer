@@ -833,11 +833,10 @@ export class Runtime {
       const url = webURL(row.articleURL);
       if (!url || !this.alive || win.closed || progress.window.closed) return;
       try {
-        // Allow the retry after manual verification to reach the source again.
-        this.sourcePolicy.clearCooldowns();
         // No isolated userContextId: the viewer must share Zotero's default
         // cookie jar so verification cookies are reused by HTTP downloads.
         const viewer = Zotero.openInViewer(url, { allowJavaScript: true });
+        this.sourcePolicy.clearAccessBlocks();
         Zotero.Utilities?.Internal?.activate?.(viewer);
       } catch (error) {
         Zotero.logError(error);

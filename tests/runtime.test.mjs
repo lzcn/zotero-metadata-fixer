@@ -2085,7 +2085,7 @@ test("Zotero viewer handoff opens one trusted article on request, never a whole 
       const { runtime, win, state } = runFixture(items[0]);
       win.ZoteroPane.getSelectedItems = () => items;
       let clears = 0;
-      runtime.sourcePolicy.clearCooldowns = () => clears++;
+      runtime.sourcePolicy.clearAccessBlocks = () => clears++;
       runtime.updatePDF = async () => {
         throw new Error("HTTP 418\nOpen access: timeout");
       };

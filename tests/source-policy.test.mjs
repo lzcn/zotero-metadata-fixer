@@ -142,13 +142,29 @@ test("403 and HTTP-200 challenges stop a source across batches without mirror ho
   }
 });
 
-test("manual verification clears cooldowns so the next request retries the source", async () => {
+test("manual verification clears access blocks so the next request retries the source", async () => {
   const policy = new SourcePolicy();
   policy.failed("https://doi.org/10.1000/article", { blocked: true });
   await assert.rejects(
     policy.acquire("https://doi.org/10.1000/article", new Operation()),
     (error) => error.status === 403 && error.cooldown,
   );
-  policy.clearCooldowns();
+  policy.clearAccessBlocks();
   (await policy.acquire("https://doi.org/10.1000/article", new Operation()))();
+});
+
+test("verification preserves rate limits even after a redirected challenge", async () => {
+  const policy = new SourcePolicy();
+  const url = "https://publisher.test/article";
+  policy.failed(url, {
+    status: 429,
+    blocked: true,
+    xmlhttp: { getResponseHeader: () => "120" },
+  });
+  policy.failed(url, { blocked: true });
+  policy.clearAccessBlocks();
+  await assert.rejects(
+    policy.acquire(url, new Operation()),
+    (error) => error.status === 429 && error.cooldown,
+  );
 });
