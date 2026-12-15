@@ -124,6 +124,28 @@ const server = createServer((request, response) => {
     </head><body>${conference ? `<pre>@inproceedings{generic,title={${title}},author={Lu, Zhi},booktitle={Proceedings of the Unlisted Systems Meeting},year={2026},volume={7},pages={11--19}}</pre>` : ""}</body></html>`);
     return;
   }
+  if (request.url === "/viewer-session") {
+    // Delay so the viewer attaches its pageshow listener before the local page finishes.
+    setTimeout(() => {
+      response.writeHead(200, {
+        "Content-Type": "text/html",
+        "Set-Cookie":
+          "ml_viewer_cookie=verified; Path=/; Max-Age=3600; SameSite=Lax",
+      });
+      response.end("<!doctype html><title>Verified</title>ok");
+    }, 100);
+    return;
+  }
+  if (request.url === "/viewer-check") {
+    const cookie = String(request.headers.cookie || "");
+    response.writeHead(200, { "Content-Type": "text/plain" });
+    response.end(
+      cookie.includes("ml_viewer_cookie=verified")
+        ? "cookie-shared"
+        : "cookie-missing",
+    );
+    return;
+  }
   if (request.url === "/pdf-article" || request.url === "/pdf-slow-article") {
     response.writeHead(200, { "Content-Type": "text/html" });
     response.end(
@@ -369,6 +391,14 @@ startup = async function(data) {
       };
       const strings = MLRuntime.preferenceData().strings;
       const view = win.ZoteroPane.itemsView;
+      const viewerURL = ${JSON.stringify(slowURL.replace("/pending", "/viewer-session"))};
+      const viewerCheckURL = ${JSON.stringify(slowURL.replace("/pending", "/viewer-check"))};
+      const viewerWindow = Zotero.openInViewer(viewerURL, { allowJavaScript: true });
+      await wait(() => viewerWindow.document.title === 'Verified');
+      const cookieResponse = await Zotero.HTTP.request('GET', viewerCheckURL);
+      viewerWindow.close();
+      if (cookieResponse.responseText !== 'cookie-shared') throw new Error('Zotero viewer cookie was not reused: ' + cookieResponse.responseText);
+      result.zoteroViewerCookie = true;
       MLRuntime.configurePublicationDisplay();
       if (Zotero.ItemTreeManager.getCustomColumns().some(col => col.pluginID === 'metadata-linter@lzcn')) throw new Error('Unexpected duplicate column');
       if (view._renderCell === MLHostNativeRenderer) throw new Error('Startup did not decorate native renderer');
@@ -1060,13 +1090,15 @@ startup = async function(data) {
       const findCommand = doc.querySelector('#zotero-itemmenu .zotero-menuitem-find-file');
       const originalFind = win.ZoteroPane.findFilesForSelectedItems;
       const originalLaunch = Zotero.launchURL;
+      const originalOpenViewer = Zotero.openInViewer;
       const originalOA = Zotero.Utilities.Internal.getOpenAccessPDFURLs;
       const originalNativeFiles = Zotero.Attachments.addAvailableFiles;
       const beforeFullTextRequest = MLRuntime.request;
       try {
         const opened = [];
         let nativeCalls = 0;
-        Zotero.launchURL = url => opened.push(url);
+        Zotero.launchURL = () => { throw new Error('Must open article in Zotero'); };
+        Zotero.openInViewer = (url, options) => { if (!options?.allowJavaScript) throw new Error('Viewer requires JavaScript'); opened.push(url); return { focus(){} }; };
         win.ZoteroPane.findFilesForSelectedItems = () => {nativeCalls++};
         Zotero.Utilities.Internal.getOpenAccessPDFURLs = async () => [];
         MLRuntime.request = async () => { throw new Error('HTTP 403'); };
@@ -1083,14 +1115,14 @@ startup = async function(data) {
         await wait(() => MLRuntime.progressWindow?.document.querySelector('.open-article') || nativeCalls>1);
         if (nativeCalls !== 1) throw new Error('Native full text command was not intercepted');
         const button = await wait(() => MLRuntime.progressWindow?.document.querySelector('.open-article'));
-        if (opened.length || !button.getBoundingClientRect().width) throw new Error('Browser fallback was not manual by default');
+        if (opened.length || !button.getBoundingClientRect().width) throw new Error('Zotero viewer fallback was not manual by default');
         button.click();
-        if (opened.length !== 1 || opened[0] !== 'https://doi.org/' + pdfItem.getField('DOI')) throw new Error('Wrong browser link: ' + JSON.stringify(opened));
+        if (opened.length !== 1 || opened[0] !== 'https://doi.org/' + pdfItem.getField('DOI')) throw new Error('Wrong Zotero viewer link: ' + JSON.stringify(opened));
         for (const window of [...MLRuntime.dialogs]) window.close();
         browserSetting.checked = true;
         browserSetting.dispatchEvent(new settings.Event('command'));
         await MLRuntime.run(win,'pdf');
-        if (opened.length !== 2 || opened[0] !== opened[1]) throw new Error('Single-item browser handoff failed');
+        if (opened.length !== 2 || opened[0] !== opened[1]) throw new Error('Single-item Zotero viewer handoff failed');
         for (const window of [...MLRuntime.dialogs]) window.close();
         const pmcItem = new Zotero.Item("journalArticle");
         pmcItem.setField("title", "PMCID-only host test");
@@ -1124,10 +1156,11 @@ startup = async function(data) {
         const [openFile] = Zotero.Items.get(openItem.getAttachments());
         if (openItem.getAttachments().length !== 1 || openFile.getField("url") !== openURL || !await openFile.fileExists() || opened.length !== 2) throw new Error("Failed to attach open copy: " + JSON.stringify(MLRuntime.progressState.rows.at(-1)));
         for (const window of [...MLRuntime.dialogs]) window.close();
-        result.fullText = {nativeRestored:true,intercepted:true,manual:true,automatic:true,mixed:true,openCopy:true};
+        result.fullText = {nativeRestored:true,intercepted:true,manual:true,automatic:true,mixed:true,openCopy:true,zoteroViewer:true};
       } finally {
         win.ZoteroPane.findFilesForSelectedItems = originalFind;
         Zotero.launchURL = originalLaunch;
+        Zotero.openInViewer = originalOpenViewer;
         Zotero.Utilities.Internal.getOpenAccessPDFURLs = originalOA;
         Zotero.Attachments.addAvailableFiles = originalNativeFiles;
         MLRuntime.request = beforeFullTextRequest;

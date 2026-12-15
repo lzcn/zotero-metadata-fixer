@@ -141,3 +141,14 @@ test("403 and HTTP-200 challenges stop a source across batches without mirror ho
     (await policy.acquire("https://dblp.org/search", new Operation()))();
   }
 });
+
+test("manual verification clears cooldowns so the next request retries the source", async () => {
+  const policy = new SourcePolicy();
+  policy.failed("https://doi.org/10.1000/article", { blocked: true });
+  await assert.rejects(
+    policy.acquire("https://doi.org/10.1000/article", new Operation()),
+    (error) => error.status === 403 && error.cooldown,
+  );
+  policy.clearCooldowns();
+  (await policy.acquire("https://doi.org/10.1000/article", new Operation()))();
+});

@@ -145,6 +145,10 @@ export class SourcePolicy {
     });
   }
 
+  clearCooldowns(): void {
+    this.cooldowns.clear();
+  }
+
   clear(): void {
     this.queues.clear();
     this.cooldowns.clear();

@@ -2054,7 +2054,7 @@ test("Find Full Text action leaves item metadata untouched", async () => {
   assert.equal(state.progress.rows[0].pdfStatus, "PDF updated");
 });
 
-test("browser handoff opens one trusted article on request, never a whole batch", async () => {
+test("Zotero viewer handoff opens one trusted article on request, never a whole batch", async () => {
   const original = globalThis.Zotero;
   try {
     for (const count of [1, 2]) {
@@ -2073,10 +2073,19 @@ test("browser handoff opens one trusted article on request, never a whole batch"
         Prefs: {
           get: (key) => (key.endsWith(".openBlocked") ? true : undefined),
         },
-        launchURL: (url) => opened.push(url),
+        launchURL: () => {
+          throw new Error("Must open in Zotero");
+        },
+        openInViewer: (url, options) => {
+          assert.equal(options.allowJavaScript, true);
+          opened.push(url);
+          return { focus() {} };
+        },
       };
       const { runtime, win, state } = runFixture(items[0]);
       win.ZoteroPane.getSelectedItems = () => items;
+      let clears = 0;
+      runtime.sourcePolicy.clearCooldowns = () => clears++;
       runtime.updatePDF = async () => {
         throw new Error("HTTP 418\nOpen access: timeout");
       };
@@ -2090,11 +2099,14 @@ test("browser handoff opens one trusted article on request, never a whole batch"
         row.articleURL,
         "https://doi.org/" + published.DOI + (count - 1),
       );
+      const clearsBefore = clears;
       state.progress.openArticle(row);
       assert.equal(opened.at(-1), row.articleURL);
+      assert.equal(clears, clearsBefore + 1);
       const before = opened.length;
       state.progress.openArticle({ articleURL: "javascript:alert(1)" });
       assert.equal(opened.length, before);
+      assert.equal(clears, clearsBefore + 1);
     }
   } finally {
     globalThis.Zotero = original;

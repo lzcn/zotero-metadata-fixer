@@ -18,14 +18,14 @@ It also looks for missing PDFs on verified articles and checks for a newer PDF, 
 
 **Find Full Text** in the item context menu only fills missing files. The plugin tries the publisher first. For a missing PDF with a DOI, it then asks Zotero for open copies, preferring the published version over an accepted manuscript. In mixed selections, only unsupported items such as PMCID-only records go to Zotero. Its progress window may appear alongside the plugin’s results.
 
-If a site requires verification, click **Open in browser** in the results. Use your usual browser session and drag the downloaded PDF onto the parent item. The plugin does not read browser cookies or import files from your Downloads folder. Batch runs never open tabs automatically.
+If a site requires verification or sign-in, click **Open in Zotero** in the results, or enable automatic opening for single-item updates. Complete verification in the Zotero window; its cookies stay in Zotero and are reused by later metadata and PDF requests. If a site does not work in the Zotero viewer, use your usual browser and drag the downloaded PDF onto the parent item. The plugin does not read browser cookies or import files from your Downloads folder. Batch runs never open windows automatically.
 
 Zotero annotations prevent PDF updates. Metadata can still be saved. **Annotations embedded in the file by external editors are no longer checked.** They may remain only in the old main PDF, which moves to Trash after a validated replacement. Notes, collections, tags, relations and supplementary files are preserved. Editing an item during retrieval stops its update.
 
 ## Settings
 
 - Use Metadata Fixer for Find Full Text (on by default). Turn it off to restore Zotero's command.
-- Optionally open the article in the system browser when a single download is blocked (off by default). Automatic opening is limited to DOI links and recognized HTTPS publication pages.
+- Optionally open the article in Zotero when a single download is blocked (off by default). Automatic opening is limited to DOI links and recognized HTTPS publication pages.
 - Render LaTeX in the Title column (on by default). For example, `$\ell_1$` appears as ℓ₁. The column also supports `$$...$$`, `\(...\)` and `\[...\]`. Unrecognized formulas stay as typed. Editing, search and citations use the original title.
 - Choose original, standard or short proceedings titles.
 - Show publication abbreviations in Zotero's native column. Disable Zotero Style's Publication Column to avoid conflicts.
